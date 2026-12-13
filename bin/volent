@@ -2,6 +2,7 @@
 # volent -- run a local VOLENT node on this machine, as you, under QEMU/KVM.
 #
 #   volent up [--image PATH|DIR]   verify the signed image, boot it, wait for health
+#   volent fetch [--yes]           download the public preview image (development keys)
 #   volent status [--short]        is it running, where, and what does it say
 #   volent logs [-f] [-n N]        the node's serial console
 #   volent down                    stop it and throw its scratch disk away
@@ -21,6 +22,11 @@ VOLENT_PUBKEY_SPKI_B64='MCowBQYDK2VwAyEA6q2sxOHtS3Bz3PLCVn33qKHiIWJ3D72Xv4P8WZen
 IMAGES_DIR="${VOLENT_IMAGES_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/volent/images}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/volent/node"
 SIGNUP_URL="https://app.volent.dev/signup"
+# Where the public preview is published. The files there are NOT trusted: the
+# signed manifest is checked against the key above, and the disk against the
+# manifest, before anything is kept. PREVIEW names the image to fetch.
+PREVIEW_URL="${VOLENT_PREVIEW_URL:-https://github.com/vinpatel/omarchy-volent/releases/download/preview}"
+PREVIEW_MAX_BYTES=$((2 * 1024 * 1024 * 1024))
 CONTACT_URL="https://volent.dev/pricing/#contact"
 GUEST_API_PORT=8080           # where the node's control API listens inside the guest
 PORT_BASE="${VOLENT_PORT:-47800}"
@@ -57,8 +63,14 @@ notify() {
 }
 
 WORK=""
-cleanup_work() { [[ -n $WORK ]] && rm -rf -- "$WORK"; return 0; }
+INCOMING=""
+cleanup_work() {
+  [[ -n $WORK ]] && rm -rf -- "$WORK"
+  [[ -n $INCOMING ]] && rm -rf -- "$INCOMING"
+  return 0
+}
 trap cleanup_work EXIT
+work() { [[ -n $WORK ]] || WORK=$(mktemp -d "${TMPDIR:-/tmp}/volent.XXXXXX"); }
 
 # --- the running node --------------------------------------------------------
 
@@ -88,7 +100,8 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
     where=$(dirname -- "$where")
   fi
   [[ -d $where ]] || return 1
-  mapfile -t found < <(find "$where" -maxdepth 2 -type f -name '*.manifest' | sort)
+  # Hidden entries are skipped: .incoming.* is a download in progress.
+  mapfile -t found < <(find "$where" -maxdepth 2 -not -path '*/.*' -type f -name '*.manifest' | sort)
   case ${#found[@]} in
     0) return 1 ;;
     1) printf '%s\n' "${found[0]}" ;;
@@ -99,32 +112,129 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
 no_image() {
   cat <<EOF
 
-VOLENT's image is not publicly downloadable. Sign up here, and we send it
-to you after a short call:
+No VOLENT image on this machine yet ($IMAGES_DIR is empty). Two ways to get one:
 
-  $SIGNUP_URL
-
-When you have it, put the image files (volent-*.qcow2 or volent-*.raw, plus
-the .manifest and .manifest.sig next to it) in
-
-  $IMAGES_DIR/
-
-and run: volent up
-
-Rather talk to someone first? Run: volent request
+  1. The public preview, signed with DEVELOPMENT keys, to try it locally:
+       volent fetch
+  2. A production image, after sign-up and a short call:
+       $SIGNUP_URL
 
 EOF
-  open_url "$SIGNUP_URL"
+  if [[ -t 0 && -t 1 ]]; then
+    local ans
+    read -r -p "Fetch the public preview now? [y/N] " ans
+    if [[ $ans == [yY]* ]]; then
+      cmd_fetch --yes && return 0
+    fi
+  fi
   exit 1
 }
 
-# Sets IMG_* globals. Refuses on anything that does not check out.
-verify_image() {
-  local man=$1 sig="$1.sig" dir raw_name qcow_name want got bytes
-  dir=$(dirname -- "$man")
-  [[ -s $sig ]] || refuse "there is no signature for $man" "expected $sig next to it."
+# --- the public preview ----------------------------------------------------------
 
-  WORK=$(mktemp -d "${TMPDIR:-/tmp}/volent.XXXXXX")
+# dl <url> <out> <max-bytes> [progress]. HTTPS only, redirects included.
+dl() {
+  local show=(-sS)
+  [[ ${4:-} == progress && -t 2 ]] && show=(--progress-bar)
+  curl "${show[@]}" --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 15 --retry 2 --max-filesize "$3" -o "$2" -- "$1"
+}
+
+preview_label() {
+  cat <<EOF
+
+  PUBLIC PREVIEW: $IMG_PRODUCT $IMG_VERSION   (channel=$IMG_CHANNEL, sb_key_provenance=$IMG_PROV)
+  Signed with DEVELOPMENT keys. Those keys are disclosed and protect nothing.
+  Use it to try VOLENT on this machine, not as a production trust anchor.
+
+EOF
+}
+
+# Download the public preview into $IMAGES_DIR/preview. Nothing fetched is
+# trusted: the pointer only chooses which signed manifest to ask for; the
+# manifest must verify against the pinned key; the disk must hash to what the
+# manifest says. An older signed preview than one already seen here is refused,
+# so a stale mirror cannot roll this machine back to an image with known bugs.
+cmd_fetch() {
+  local yes=0 base raw_name qcow want have newest dest ans t
+  while (($#)); do
+    case $1 in
+      --yes | -y) yes=1; shift ;;
+      *) die "fetch: unknown option $1" ;;
+    esac
+  done
+  for t in curl openssl sha256sum base64; do
+    command -v "$t" >/dev/null 2>&1 || die "missing: $t"
+  done
+  mkdir -p -- "$IMAGES_DIR"
+  INCOMING=$(mktemp -d "$IMAGES_DIR/.incoming.XXXXXX")
+
+  say "asking $PREVIEW_URL for the current preview..."
+  dl "$PREVIEW_URL/PREVIEW" "$INCOMING/PREVIEW" 1024 \
+    || die "could not reach the preview at $PREVIEW_URL"
+  base=$(head -n 1 "$INCOMING/PREVIEW" | tr -d '[:space:]')
+  [[ $base =~ ^[A-Za-z0-9._-]{1,128}$ ]] || refuse "the preview pointer at $PREVIEW_URL/PREVIEW names no usable image."
+  dl "$PREVIEW_URL/$base.manifest" "$INCOMING/$base.manifest" 65536 \
+    && dl "$PREVIEW_URL/$base.manifest.sig" "$INCOMING/$base.manifest.sig" 4096 \
+    || die "could not download the manifest for $base"
+
+  verify_manifest "$INCOMING/$base.manifest"
+  manifest_fields
+  [[ $IMG_CHANNEL == dev || $IMG_CHANNEL == release ]] \
+    || refuse "the signed manifest has an unknown channel '$IMG_CHANNEL'."
+  [[ -n $IMG_VERSION && -n $IMG_PROV ]] || refuse "the signed manifest carries no version or key provenance."
+
+  have=""
+  [[ -s $IMAGES_DIR/.preview-version ]] && have=$(<"$IMAGES_DIR/.preview-version")
+  if [[ -n $have && $have != "$IMG_VERSION" && -z ${VOLENT_ALLOW_OLDER:-} ]]; then
+    newest=$(printf '%s\n%s\n' "$have" "$IMG_VERSION" | sort -V | tail -n 1)
+    [[ $newest == "$IMG_VERSION" ]] \
+      || refuse "the preview offered is $IMG_VERSION, older than $have, which this machine already had." \
+                "An older signed image can carry bugs that are since fixed, so it is not taken." \
+                "To go back on purpose: VOLENT_ALLOW_OLDER=1 volent fetch"
+  fi
+  if [[ -f $IMAGES_DIR/preview/$base.manifest ]] && cmp -s -- "$IMAGES_DIR/preview/$base.manifest" "$WORK/manifest"; then
+    say "already have the current preview ($IMG_VERSION) in $IMAGES_DIR/preview"
+    return 0
+  fi
+
+  raw_name=$(field raw_name)
+  [[ $raw_name =~ ^[A-Za-z0-9._-]+\.raw$ ]] || refuse "the signed manifest names no usable raw image."
+  qcow="${raw_name%.raw}.qcow2"
+  want=$(field qcow2_sha256)
+  [[ $want =~ ^[0-9a-f]{64}$ ]] || refuse "the signed manifest carries no sha256 for the qcow2 image."
+
+  preview_label
+  if ((!yes)); then
+    [[ -t 0 ]] || die "not a terminal; to download without asking: volent fetch --yes"
+    read -r -p "Download $qcow from $PREVIEW_URL? [y/N] " ans
+    [[ $ans == [yY]* ]] || { say "nothing downloaded"; return 1; }
+  fi
+  dl "$PREVIEW_URL/$qcow" "$INCOMING/$qcow" "$PREVIEW_MAX_BYTES" progress \
+    || die "the download of $qcow failed"
+
+  # The same check `volent up` makes: signature again, then the disk's hash.
+  verify_image "$INCOMING/$base.manifest"
+
+  # Keep it: the previous preview is replaced only once the new one verified.
+  rm -f -- "$INCOMING/PREVIEW"
+  chmod 755 -- "$INCOMING"
+  dest="$IMAGES_DIR/preview"
+  rm -rf -- "$dest.old"
+  [[ -e $dest ]] && mv -- "$dest" "$dest.old"
+  mv -- "$INCOMING" "$dest"
+  INCOMING=""
+  rm -rf -- "$dest.old"
+  printf '%s\n' "$IMG_VERSION" >"$IMAGES_DIR/.preview-version"
+  say "kept in $dest -- boot it with: volent up"
+}
+
+# Checks the signature of manifest <man> (and <man>.sig) against the pinned key.
+# Leaves the checked bytes in $WORK/manifest; nothing is parsed before this.
+verify_manifest() {
+  local man=$1 sig="$1.sig"
+  [[ -s $sig ]] || refuse "there is no signature for $man" "expected $sig next to it."
+  work
   # Verify a private copy, then parse that same copy: the bytes checked are
   # the bytes believed.
   cp -- "$man" "$WORK/manifest"
@@ -137,12 +247,22 @@ verify_image() {
     || refuse "THE MANIFEST SIGNATURE DOES NOT VERIFY." \
               "$man was not signed by VOLENT's image key, or it has been changed."
   say "manifest signature verifies against the pinned VOLENT key"
+}
 
-  # Parsed only after the signature check.
-  field() { sed -n "s/^$1=//p" "$WORK/manifest" | head -1; }
-  [[ $(head -1 "$WORK/manifest") == "VOLENT-IMAGE/1" ]] || refuse "unrecognised manifest format in $man."
+# Only ever called after verify_manifest.
+field() { sed -n "s/^$1=//p" "$WORK/manifest" | head -1; }
+manifest_fields() {
+  [[ $(head -1 "$WORK/manifest") == "VOLENT-IMAGE/1" ]] || refuse "unrecognised manifest format."
   IMG_PRODUCT=$(field product); IMG_VERSION=$(field version)
   IMG_CHANNEL=$(field channel); IMG_PROV=$(field sb_key_provenance)
+}
+
+# Sets IMG_* globals. Refuses on anything that does not check out.
+verify_image() {
+  local man=$1 dir raw_name qcow_name want got bytes
+  verify_manifest "$man"
+  dir=$(dirname -- "$man")
+  manifest_fields
   raw_name=$(field raw_name)
   [[ $raw_name =~ ^[A-Za-z0-9._-]+\.raw$ ]] || refuse "the signed manifest names no usable raw image."
   qcow_name="${raw_name%.raw}.qcow2"
@@ -188,7 +308,7 @@ resolve_image() { # resolve_image <arg-or-empty> -> sets MAN, or runs the sign-u
     [[ -e $arg ]] || die "no such file or directory: $arg"
     MAN=$(find_manifest "$arg") || refuse "no VOLENT image manifest (*.manifest) found at $arg."
   else
-    MAN=$(find_manifest "$IMAGES_DIR") || no_image
+    MAN=$(find_manifest "$IMAGES_DIR") || { no_image; MAN=$(find_manifest "$IMAGES_DIR") || exit 1; }
   fi
 }
 
@@ -396,7 +516,7 @@ EOF
 }
 
 usage() {
-  sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+  sed -n '2,11s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 main() {
@@ -408,6 +528,7 @@ main() {
     logs) cmd_logs "$@" ;;
     down | stop) cmd_down "$@" ;;
     verify) cmd_verify "$@" ;;
+    fetch) cmd_fetch "$@" ;;
     request) cmd_request "$@" ;;
     help | -h | --help) usage ;;
     *) usage >&2; exit 2 ;;

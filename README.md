@@ -17,7 +17,7 @@ machine under KVM, as your user, with no sudo.
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
-volent up       # verify the signed image, boot it, wait until healthy
+volent up       # first run: offers the public preview; then verifies it, boots it, waits until healthy
 volent status   # where it is running and what it reports
 ```
 
@@ -61,6 +61,7 @@ vLLM, Ollama. A mock model is built in for tests that need no key.
 
 | command | what it does |
 |---|---|
+| `volent fetch [--yes]` | downloads the public preview image, verifies it, keeps it in `~/.local/share/volent/images/preview` |
 | `volent up [--image PATH\|DIR]` | verifies the image, boots it under QEMU/KVM as you, waits until the volary reports healthy, prints where its control API is |
 | `volent status [--short]` | whether a volary is running, its port, and its health document |
 | `volent logs [-f] [-n N]` | the volary's serial console |
@@ -80,25 +81,28 @@ curl -H @"$HOME/.local/state/volent/node/auth-header" http://127.0.0.1:47800/v1/
 
 ## Getting the image
 
-<!-- PICK ONE of the two drafts below, delete the other, and remove these comment markers.
+**The public preview.** Run `volent fetch`, or answer `y` when `volent up` finds no image.
+The preview is the 1.0.0 image signed with development keys (see Limits), so treat it as a local trial,
+not a production trust anchor. It is about 130 MB, and nothing is downloaded without asking: run
+`volent fetch --yes` to skip the question in scripts.
 
-DRAFT A: public preview download (needs a download path in `volent up`; today it has none)
+Nothing downloaded is trusted until it checks out:
 
-`volent up` downloads the 1.0 preview image on first run, checks its signature and
-checksum, and boots it. Nothing to sign up for. The preview is signed with development
-keys (see Limits), so treat it as a local trial, not a production trust anchor.
+- The manifest's ed25519 signature must verify against the key pinned in `bin/volent`, before any
+  field of it is read.
+- The disk must hash to the sha256 in that signed manifest.
+- The label (`channel`, `sb_key_provenance`) is read from the signed text and shown before the
+  download and on every `up`.
+- A preview older than one this machine has already had is refused, so a stale mirror cannot roll it
+  back. `VOLENT_ALLOW_OLDER=1` overrides this on purpose.
+- Downloads are HTTPS only. A failed or refused download leaves the previous preview in place.
 
-DRAFT B: current private-image path (matches bin/volent today)
+**A production image** comes after sign-up at <https://app.volent.dev/signup> and a short call.
+Put the three files you receive in `~/.local/share/volent/images/`, or anywhere and pass `--image DIR`:
 
-The image is not publicly downloadable yet. Sign up at <https://app.volent.dev/signup> and
-we send it after a short call; `volent up` without an image explains this and opens that
-page, and `volent request` opens the contact form. Put the three files you receive in
-`~/.local/share/volent/images/`, or anywhere and pass `--image DIR`:
-
-    volent-1.0.0-dev-x86_64.qcow2        (or .raw)
-    volent-1.0.0-dev-x86_64.manifest
-    volent-1.0.0-dev-x86_64.manifest.sig
--->
+    volent-<version>-x86_64.qcow2        (or .raw)
+    volent-<version>-x86_64.manifest
+    volent-<version>-x86_64.manifest.sig
 
 ## Limits
 
@@ -125,7 +129,8 @@ it runs `volent up` (or `volent status` if one is up). Everything it writes live
 `~/.local/state/volent`.
 
 Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 2048),
-`VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`.
+`VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`,
+`VOLENT_PREVIEW_URL` (where `fetch` looks; the signature check does not depend on it).
 
 To remove: `volent down`, `omarchy plugin remove dev.volent.omarchy`,
 `rm -f ~/.local/bin/volent`. Images in `~/.local/share/volent/images/` are left alone.
