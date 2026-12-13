@@ -1,108 +1,136 @@
-# VOLENT for Omarchy
+# Volent
 
-Run a local [VOLENT](https://volent.dev) node on your Omarchy machine. VOLENT is
-a sealed Linux VM image for running AI agents safely: one egress gate, a
-journal of every side effect, and a signed attestation of what it is running.
+**An operating system for AI agents: run thousands of them in one sealed VM, where every outbound call passes one gate and every run ends with a signed record.**
 
-This plugin gives you a `volent` command and a small bar indicator:
+<!-- TODO: docs/demo.gif — terminal recording: volent up -> healthy -> status -> down (about 20 s) -->
+<!-- ![volent up, status and down in a terminal](docs/demo.gif) -->
+
+Instead of containers on a cluster, Volent gives agents a whole OS. A **volary** is one
+Volent VM: hardened Linux with its own PID 1, no shell, no SSH, no package manager, a
+read-only dm-verity root, A/B signed updates, and Secure Boot + TPM attestation. Inside,
+a runtime runs the agents you declare in YAML.
+
+This repo is the `volent` CLI. It verifies a signed volary image and boots it on your
+machine under KVM, as your user, with no sudo.
+
+## Try it
+
+```sh
+omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
+volent up       # verify the signed image, boot it, wait until healthy
+volent status   # where it is running and what it reports
+```
+
+`volent` needs to be on your PATH first: see [Install](#install).
+
+## What happens when an agent misbehaves
+
+- **It tries to reach somewhere it shouldn't.** Every outbound call goes through one
+  deny-by-default gate. Anything not allowed is refused inside the VM.
+- **The VM dies mid-task.** Every side effect is journaled. On restart the run resumes
+  and a finished step is never done twice.
+- **It wants to do something risky.** Actions you list under `approval.required_for`
+  (payments, for example) wait for a person to approve them.
+- **You need to know what it did.** Each run ends with a signed record that anyone can
+  verify offline.
+
+## Proof
+
+Each figure names the image and the date it was measured on.
+
+1. **Gate refusals, measured inside the VM.** A scripted agent tried 28 places a volary must
+   never reach: all 28 refused in 3 of 3 runs, and a packet capture saw none leave.
+   (image dee0f9d0, 2026-10-29) [evidence](https://volent.dev/benchmarks/#refusal-inguest)
+2. **Crash recovery.** The VM was killed with kill -9 at five points: 6,000 of 6,000 steps
+   recovered, 0 repeated. (image ea577b4a, 2026-11-09) [evidence](https://volent.dev/benchmarks/#release-image)
+3. **Density.** 150,000 idle agents in one VM at about 4.9 KB each (729.7 MB total).
+   (phase-7 image, 2026-10-18) [evidence](https://volent.dev/benchmarks/#idle-100k)
+4. **Cold start.** About 4 s to first heartbeat (4.135 s) on a 2014 test server.
+   (image ea577b4a, 2026-11-09) [evidence](https://volent.dev/benchmarks/#release-image)
+5. **Release checks.** The 1.0.0 image passed 47 of 47 release checks.
+   (image afd190a7, 2026-11-17) [evidence](https://volent.dev/benchmarks/#v1-release)
+
+Figures 1 to 4 come from images built before 1.0.0. They have not been re-run on 1.0.0 yet.
+
+## Models
+
+Anthropic, OpenAI, and any OpenAI-compatible endpoint: Gemini, Groq, OpenRouter, Together,
+vLLM, Ollama. A mock model is built in for tests that need no key.
+
+## Commands
 
 | command | what it does |
 |---|---|
-| `volent up [--image PATH\|DIR]` | verifies the image, boots it under QEMU/KVM as you, waits until the node reports healthy, and prints where its control API is |
-| `volent status` | whether a node is running, its port, and its health document |
-| `volent logs [-f] [-n N]` | the node's serial console |
-| `volent down` | stops the node and deletes its scratch disk and credential |
+| `volent up [--image PATH\|DIR]` | verifies the image, boots it under QEMU/KVM as you, waits until the volary reports healthy, prints where its control API is |
+| `volent status [--short]` | whether a volary is running, its port, and its health document |
+| `volent logs [-f] [-n N]` | the volary's serial console |
+| `volent down` | stops it and deletes its scratch disk and credential |
 | `volent verify [--image PATH\|DIR]` | the verification step alone; boots nothing |
-| `volent request` | how to ask the VOLENT team for the image |
+| `volent request` | opens the contact form for getting the image |
 
-The bar indicator shows whether a node is running. Clicking it opens a terminal
-running `volent up`, or `volent status` if a node is already up.
-
-## Development keys
-
-**The current VOLENT image (1.0.0) is signed with development Secure Boot keys.**
-Those keys are disclosed and protect nothing. Treat a node started this way as
-a local preview, not a production trust anchor. `volent up` says this every
-time it boots such an image. It boots the image with plain UEFI firmware
-(no Secure Boot), and the node reports that boot profile in its attestation.
-
-## What `volent up` checks before it boots anything
-
-1. The image manifest (`*.manifest`) carries an ed25519 signature
-   (`*.manifest.sig`) that verifies against VOLENT's image key. The key's
-   public half is pinned in `bin/volent` and is never downloaded.
-2. The disk you have (`*.qcow2`, or else `*.raw`) has exactly the sha256 that
-   the signed manifest records.
-
-If either check fails, it refuses and boots nothing.
-
-The node runs on a qcow2 overlay in `~/.local/state/volent/node/`, so your
-image file is never written. Each `up` starts a fresh node with a new random
-API credential. The node receives that credential the same way it would in a
-cloud: as user-data from a metadata service. Here QEMU answers that request
-inside the VM network, so nothing listens on your host for it. The control API
-is forwarded to `127.0.0.1` only, on the first free port from 47800.
+Before booting, `volent up` checks that the image manifest's ed25519 signature verifies
+against a public key pinned in `bin/volent` (never downloaded), and that the disk's sha256
+matches the signed manifest. If either check fails, it boots nothing. Each `up` runs on a
+throwaway overlay with a new random API credential, and the control API is forwarded to
+`127.0.0.1` only (first free port from 47800):
 
 ```sh
 curl -H @"$HOME/.local/state/volent/node/auth-header" http://127.0.0.1:47800/v1/system/health
 ```
 
-## Requirements
-
-- An x86_64 machine with **KVM**: virtualization enabled in firmware, and
-  `/dev/kvm` usable by your user.
-- `qemu-system-x86_64`, `qemu-img`, and UEFI firmware. On Omarchy:
-  `sudo pacman -S --needed qemu-base edk2-ovmf`
-- `openssl`, `curl`, and coreutils, which Omarchy already has.
-
-The plugin never uses sudo and writes only under `~/.local/state/volent`.
-
 ## Getting the image
 
-The VOLENT image is not publicly downloadable. Sign up at
-<https://app.volent.dev/signup> and we send it to you after a short call. Running `volent up` without an
-image explains this and opens that page. If you would rather talk to someone
-first, `volent request` opens the contact form at
-<https://volent.dev/pricing/#contact>.
+<!-- PICK ONE of the two drafts below, delete the other, and remove these comment markers.
 
-Put the files you receive in `~/.local/share/volent/images/`, or anywhere else
-and pass `--image DIR`:
+DRAFT A: public preview download (needs a download path in `volent up`; today it has none)
 
-```
-volent-1.0.0-dev-x86_64.qcow2        (or .raw)
-volent-1.0.0-dev-x86_64.manifest
-volent-1.0.0-dev-x86_64.manifest.sig
-```
+`volent up` downloads the 1.0 preview image on first run, checks its signature and
+checksum, and boots it. Nothing to sign up for. The preview is signed with development
+keys (see Limits), so treat it as a local trial, not a production trust anchor.
+
+DRAFT B: current private-image path (matches bin/volent today)
+
+The image is not publicly downloadable yet. Sign up at <https://app.volent.dev/signup> and
+we send it after a short call; `volent up` without an image explains this and opens that
+page, and `volent request` opens the contact form. Put the three files you receive in
+`~/.local/share/volent/images/`, or anywhere and pass `--image DIR`:
+
+    volent-1.0.0-dev-x86_64.qcow2        (or .raw)
+    volent-1.0.0-dev-x86_64.manifest
+    volent-1.0.0-dev-x86_64.manifest.sig
+-->
+
+## Limits
+
+- **x86_64 Linux with KVM only.** `/dev/kvm` must be usable by your user. No ARM, no macOS
+  or Windows hosts.
+- **No GPU** passthrough.
+- **No clustering.** One volary per machine; there is no multi-host scheduler.
+- **1.0.0 is signed with development Secure Boot keys.** Those keys are public and protect
+  nothing. `volent up` boots it with plain UEFI firmware, says so every time, and the
+  volary reports that boot profile in its attestation.
 
 ## Install
+
+Needs `qemu-system-x86_64`, `qemu-img` and UEFI firmware (on Omarchy:
+`sudo pacman -S --needed qemu-base edk2-ovmf`), plus `openssl`, `curl` and coreutils.
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
 ln -s ~/.config/omarchy/plugins/dev.volent.omarchy/bin/volent ~/.local/bin/volent
 ```
 
-The second line puts `volent` on your PATH. Omarchy plugins do not do this for
-you, and you can skip it and run the full path instead.
+The plugin also adds a bar indicator: it shows whether a volary is running, and clicking
+it runs `volent up` (or `volent status` if one is up). Everything it writes lives under
+`~/.local/state/volent`.
 
-## Remove
+Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 2048),
+`VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`.
 
-```sh
-volent down
-omarchy plugin remove dev.volent.omarchy
-rm -f ~/.local/bin/volent
-rm -rf ~/.local/state/volent    # the last console log
-```
-
-Your images in `~/.local/share/volent/images/` are left alone.
-
-## Settings
-
-These environment variables are optional: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`
-(first port to try), `VOLENT_MEM_MB` (default 2048), `VOLENT_CPUS` (default 2),
-`VOLENT_TIMEOUT` (seconds to wait for health, default 180), and
-`VOLENT_NO_BROWSER=1`.
+To remove: `volent down`, `omarchy plugin remove dev.volent.omarchy`,
+`rm -f ~/.local/bin/volent`. Images in `~/.local/share/volent/images/` are left alone.
 
 ## Licence
 
-The plugin's own files are under the MIT licence (see `LICENSE`). The VOLENT
-image is not part of this repository and is licensed separately.
+MIT (see `LICENSE`) for this CLI and plugin. The Volent image is not part of this
+repository and is licensed separately.
