@@ -139,3 +139,9 @@ To remove: `volent down`, `omarchy plugin remove dev.volent.omarchy`,
 
 MIT (see `LICENSE`) for this CLI and plugin. The Volent image is not part of this
 repository and is licensed separately.
+
+The image contains open-source software: the Linux kernel, GRUB, glibc, Erlang/OTP,
+Elixir, wasmtime and more. Every component's licence text is in
+`volent-<version>-THIRD-PARTY-NOTICES.txt`, and the corresponding source (with the
+patches applied and the kernel configuration used) is in `volent-<version>-sources.tar`.
+Both are published next to the image in the same release.
