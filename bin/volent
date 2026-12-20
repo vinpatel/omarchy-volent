@@ -111,20 +111,22 @@ take_lock() { # take_lock <wait-seconds>
 
 # --- the console log stays small ---------------------------------------------------
 
-# The guest writes the console log, so it is rotated: once serial.log passes
-# 4 MiB it becomes serial.log.1 (replacing the older one) and starts again.
-# QEMU appends (append=on), so emptying the file in place is safe.
+# The guest writes the console log, so the host never lets it write a file
+# directly. QEMU writes into a pipe; this reader copies at most 4 MiB into
+# serial.log, then makes it serial.log.1 (replacing the older one) and starts
+# a new serial.log. Host storage for the log is therefore at most 8 MiB, however
+# fast the guest writes. It ends when QEMU closes the pipe.
 SERIAL_MAX_BYTES=$((4 * 1024 * 1024))
-start_log_keeper() { # start_log_keeper <qemu-pid>
-  local qpid=$1 log="$STATE/serial.log"
+start_log_keeper() {
+  local fifo="$STATE/serial" log="$STATE/serial.log"
+  mkfifo -m 600 -- "$fifo.in" "$fifo.out"
   (
     trap '' HUP
-    while kill -0 "$qpid" 2>/dev/null; do
-      if (( $(stat -c%s -- "$log" 2>/dev/null || echo 0) > SERIAL_MAX_BYTES )); then
-        cp -f -- "$log" "$log.1.tmp" && mv -f -- "$log.1.tmp" "$log.1"
-        truncate -s 0 -- "$log"
-      fi
-      sleep 1
+    exec 3<"$fifo.out"
+    while :; do
+      stdbuf -o0 head -c "$SERIAL_MAX_BYTES" <&3 >"$log" || break
+      (( $(stat -c%s -- "$log") < SERIAL_MAX_BYTES )) && break   # the pipe closed: QEMU is gone
+      mv -f -- "$log" "$log.1"
     done
   ) 9>&- </dev/null >/dev/null 2>&1 &
   printf '%s\n' "$!" >"$STATE/logkeeper.pid"
@@ -477,6 +479,7 @@ cmd_up() {
   port=$(pick_port)
   printf '%s\n' "$port" >"$STATE/port"
   : >"$STATE/serial.log"
+  start_log_keeper
 
   say "booting on KVM ($CPUS vCPU, ${MEM_MB} MiB); control API -> 127.0.0.1:$port"
   t0=$(date +%s)
@@ -490,12 +493,11 @@ cmd_up() {
     -netdev "user,id=n0,net=169.254.169.0/24,guestfwd=tcp:169.254.169.254:80-cmd:$SELF_DIR/volent-imds $STATE,hostfwd=tcp:127.0.0.1:$port-:$GUEST_API_PORT" \
     -device virtio-net-pci,netdev=n0 \
     -display none -monitor none \
-    -chardev "file,id=ser0,path=$STATE/serial.log,append=on" -serial chardev:ser0 \
+    -chardev "pipe,id=ser0,path=$STATE/serial" -serial chardev:ser0 \
     -pidfile "$STATE/qemu.pid" -daemonize 9>&- \
     || die "QEMU did not start (see the message above)."
 
   pid=$(node_pid) || die "QEMU started but is not running; see: volent logs"
-  start_log_keeper "$pid"
   say "QEMU pid $pid; waiting for the node to report healthy (up to ${HEALTH_TIMEOUT}s)..."
 
   for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
