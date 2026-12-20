@@ -64,7 +64,11 @@ notify() {
 
 WORK=""
 INCOMING=""
+LAUNCHING=0
 cleanup_work() {
+  # 'volent up' failed after the log keeper started and QEMU is not running:
+  # end the keeper rather than leave it waiting on the pipe.
+  if ((LAUNCHING)) && ! node_pid >/dev/null; then stop_log_keeper; fi
   [[ -n $WORK ]] && rm -rf -- "$WORK"
   [[ -n $INCOMING ]] && rm -rf -- "$INCOMING"
   return 0
@@ -117,20 +121,69 @@ take_lock() { # take_lock <wait-seconds>
 # a new serial.log. Host storage for the log is therefore at most 8 MiB, however
 # fast the guest writes. It ends when QEMU closes the pipe.
 SERIAL_MAX_BYTES=$((4 * 1024 * 1024))
+#
+# The keeper runs in its own session and process group (setsid), and its PID
+# and start time are recorded. stop_log_keeper ends exactly that group, the
+# reader and its head together, and waits until it is gone; launch failure,
+# 'volent down' and the next 'volent up' all call it before they remove the
+# keeper's state. Nothing else is ever signalled.
 start_log_keeper() {
-  local fifo="$STATE/serial" log="$STATE/serial.log"
+  local fifo="$STATE/serial" log="$STATE/serial.log" pid start
   mkfifo -m 600 -- "$fifo.in" "$fifo.out"
-  (
-    trap '' HUP
-    exec 3<"$fifo.out"
+  # shellcheck disable=SC2016  # expanded by the keeper's own shell
+  setsid bash -c '
+    trap "" HUP
+    exec 3<"$1"
     while :; do
-      stdbuf -o0 head -c "$SERIAL_MAX_BYTES" <&3 >"$log" || break
-      (( $(stat -c%s -- "$log") < SERIAL_MAX_BYTES )) && break   # the pipe closed: QEMU is gone
-      mv -f -- "$log" "$log.1"
-    done
-  ) 9>&- </dev/null >/dev/null 2>&1 &
-  printf '%s\n' "$!" >"$STATE/logkeeper.pid"
+      stdbuf -o0 head -c "$3" <&3 >"$2" || break
+      (( $(stat -c%s -- "$2") < $3 )) && break   # the pipe closed: QEMU is gone
+      mv -f -- "$2" "$2.1"
+    done' volent-log "$fifo.out" "$log" "$SERIAL_MAX_BYTES" 9>&- </dev/null >/dev/null 2>&1 &
+  pid=$!
   disown
+  start=$(proc_start "$pid") || die "the console log keeper did not start."
+  printf '%s %s\n' "$pid" "$start" >"$STATE/logkeeper.pid"
+}
+
+proc_start() { # proc_start <pid> -> the process's start time (field 22 of /proc/<pid>/stat)
+  local st
+  { read -r st <"/proc/$1/stat"; } 2>/dev/null || return 1
+  st=${st##*) }
+  # shellcheck disable=SC2086  # split into fields on purpose
+  set -- $st
+  printf '%s\n' "${20}"
+}
+
+# Succeeds, and sets KPID, only while the recorded keeper is still that same
+# process (same start time) and still leads its own process group.
+KPID=""
+keeper_alive() {
+  local pid start st
+  KPID=""
+  [[ -s $STATE/logkeeper.pid ]] || return 1
+  read -r pid start <"$STATE/logkeeper.pid" || return 1
+  [[ $pid =~ ^[0-9]+$ && $start =~ ^[0-9]+$ ]] || return 1
+  { read -r st <"/proc/$pid/stat"; } 2>/dev/null || return 1
+  st=${st##*) }
+  # shellcheck disable=SC2086
+  set -- $st
+  [[ $3 == "$pid" && ${20} == "$start" ]] || return 1
+  KPID=$pid
+}
+
+stop_log_keeper() {
+  local i grp=""
+  if keeper_alive; then
+    grp=$KPID
+    # After QEMU has gone the keeper ends by itself at the end of the pipe;
+    # give it a moment to write the last lines, then end it.
+    for ((i = 0; i < 20; i++)); do keeper_alive || break; sleep 0.1; done
+    keeper_alive && kill -TERM -- "-$KPID" 2>/dev/null
+    for ((i = 0; i < 30; i++)); do kill -0 -- "-$grp" 2>/dev/null || break; sleep 0.1; done
+    keeper_alive && kill -KILL -- "-$KPID" 2>/dev/null
+    for ((i = 0; i < 30; i++)); do kill -0 -- "-$grp" 2>/dev/null || break; sleep 0.1; done
+  fi
+  rm -f -- "$STATE/logkeeper.pid" "$STATE/serial.in" "$STATE/serial.out"
 }
 
 # --- finding and verifying an image -------------------------------------------
@@ -443,7 +496,9 @@ cmd_up() {
   # QEMU splits -netdev on ',' and runs the guestfwd command split on spaces.
   [[ $STATE$SELF_DIR != *[,[:space:]]* ]] || die "paths with ',' or spaces are not supported here: $STATE / $SELF_DIR"
 
-  # Fresh, private, throwaway state for this node.
+  # Fresh, private, throwaway state for this node. A keeper left from an
+  # earlier node is ended first, so its files are never removed under it.
+  stop_log_keeper
   rm -rf -- "$STATE"
   mkdir -p -- "$STATE"
   chmod 700 -- "$STATE"
@@ -479,6 +534,7 @@ cmd_up() {
   port=$(pick_port)
   printf '%s\n' "$port" >"$STATE/port"
   : >"$STATE/serial.log"
+  LAUNCHING=1
   start_log_keeper
 
   say "booting on KVM ($CPUS vCPU, ${MEM_MB} MiB); control API -> 127.0.0.1:$port"
@@ -519,6 +575,7 @@ VOLENT is up -- healthy after $(( $(date +%s) - t0 ))s.
   stop          volent down
 
 EOF
+  LAUNCHING=0
   notify "Node is up on 127.0.0.1:$port"
 }
 
@@ -596,6 +653,9 @@ cmd_down() {
   else
     say "not running"
   fi
+  # QEMU is gone, so the log keeper is ended (and waited for) before its pipe
+  # and PID file are removed.
+  stop_log_keeper
   # Throw the scratch disk and the credential away; keep the console log.
   [[ -d $STATE ]] && find "$STATE" -mindepth 1 -maxdepth 1 ! -name serial.log ! -name serial.log.1 -exec rm -rf -- {} +
   say "stopped; scratch disk and credential removed (last console log kept: volent logs)"
