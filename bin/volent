@@ -170,8 +170,23 @@ cmd_fetch() {
   INCOMING=$(mktemp -d "$IMAGES_DIR/.incoming.XXXXXX")
 
   say "asking $PREVIEW_URL for the current preview..."
-  dl "$PREVIEW_URL/PREVIEW" "$INCOMING/PREVIEW" 1024 \
-    || die "could not reach the preview at $PREVIEW_URL"
+  if ! dl "$PREVIEW_URL/PREVIEW" "$INCOMING/PREVIEW" 1024 2>/dev/null; then
+    rm -rf -- "$INCOMING"; INCOMING=""
+    cat >&2 <<EOF
+
+The public preview image is not available for download right now
+($PREVIEW_URL).
+
+To get the image, sign up and the team will send it:
+  $SIGNUP_URL
+
+Already have an image? Put it in $IMAGES_DIR, or run:
+  volent up --image /path/to/image-folder
+
+EOF
+    open_url "$SIGNUP_URL"
+    exit 1
+  fi
   base=$(head -n 1 "$INCOMING/PREVIEW" | tr -d '[:space:]')
   [[ $base =~ ^[A-Za-z0-9._-]{1,128}$ ]] || refuse "the preview pointer at $PREVIEW_URL/PREVIEW names no usable image."
   dl "$PREVIEW_URL/$base.manifest" "$INCOMING/$base.manifest" 65536 \

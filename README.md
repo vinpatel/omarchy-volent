@@ -17,7 +17,7 @@ machine under KVM, as your user, with no sudo.
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
-volent up       # first run: offers the public preview; then verifies it, boots it, waits until healthy
+volent up       # first run: offers the public preview; verifies the signed image, boots it, waits until healthy
 volent status   # where it is running and what it reports
 ```
 
