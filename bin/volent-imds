@@ -18,32 +18,59 @@ export LC_ALL=C
 state=${1:?state dir}
 session=$(<"$state/imds-session")
 
+# The guest is on the other end, so everything is bounded: at most 16 handler processes
+# at once, 10 s per connection, 16 requests, 32 headers per request, 4 KiB per
+# line and per body, and 32 KiB read in total. Past any limit it hangs up.
+MAX_HANDLERS=16 DEADLINE=10 MAX_REQUESTS=16 MAX_HEADERS=32 MAX_LINE=4096 MAX_BODY=4096 MAX_TOTAL=32768
+(( $(pgrep -fc -- "volent-imds $state\$" || echo 0) <= MAX_HANDLERS )) || exit 0
+total=0 requests=0
+
+left() { local l=$((DEADLINE - SECONDS)); ((l > 0)) || exit 1; printf '%s' "$l"; }
+# getline <var>: one line of at most MAX_LINE bytes, within the deadline.
+getline() {
+  local t
+  t=$(left) || exit 0
+  IFS= read -r -n "$MAX_LINE" -t "$t" "$1" || exit 0
+  local -n v=$1
+  ((${#v} < MAX_LINE)) || exit 0          # a line this long never ended: hang up
+  total=$((total + ${#v} + 1))
+  ((total <= MAX_TOTAL)) || exit 0
+}
+
 reply() { # reply <code> <reason> <body>
   printf 'HTTP/1.1 %s %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s' \
     "$1" "$2" "${#3}" "$3"
 }
 
-while IFS= read -r -t 30 line; do
+while getline line; do
   line=${line%$'\r'}
   [[ -n $line ]] || continue
+  ((++requests <= MAX_REQUESTS)) || exit 0
   method=${line%% *}
   path=${line#* }
   path=${path%% *}
 
   length=0
   token=""
-  while IFS= read -r -t 30 header; do
+  headers=0
+  while getline header; do
     header=${header%$'\r'}
     [[ -n $header ]] || break
+    ((++headers <= MAX_HEADERS)) || exit 0
     name=${header%%:*}
     value=${header#*:}
     value=${value# }
     case ${name,,} in
-      content-length) [[ $value =~ ^[0-9]+$ ]] && length=$value ;;
+      content-length) [[ $value =~ ^[0-9]{1,6}$ ]] || exit 0; length=$((10#$value)) ;;
       x-aws-ec2-metadata-token) token=$value ;;
     esac
   done
-  ((length > 0 && length < 65536)) && IFS= read -r -N "$length" -t 30 _
+  ((length <= MAX_BODY)) || exit 0
+  if ((length > 0)); then
+    total=$((total + length))
+    ((total <= MAX_TOTAL)) || exit 0
+    IFS= read -r -N "$length" -t "$(left)" _ || exit 0
+  fi
 
   case "$method $path" in
     "PUT /latest/api/token")

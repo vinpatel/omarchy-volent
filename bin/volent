@@ -51,7 +51,7 @@ graphical() { [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} && -z ${VOLENT_NO_BROWSER:-
 
 open_url() {
   if graphical && command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$1" >/dev/null 2>&1 &
+    xdg-open "$1" >/dev/null 2>&1 9>&- &
     say "opened $1 in your browser"
   else
     say "open this in a browser: $1"
@@ -59,7 +59,7 @@ open_url() {
 }
 
 notify() {
-  graphical && command -v notify-send >/dev/null 2>&1 && notify-send -a VOLENT "VOLENT" "$1" 2>/dev/null || true
+  graphical && command -v notify-send >/dev/null 2>&1 && notify-send -a VOLENT "VOLENT" "$1" 2>/dev/null 9>&- || true
 }
 
 WORK=""
@@ -86,9 +86,49 @@ node_pid() {
   printf '%s\n' "$pid"
 }
 
+# The answer comes from the guest, so it is capped: at most 64 KiB is kept.
+HEALTH_MAX_BYTES=65536
 health() { # health <port> <outfile> -> prints the HTTP status code
-  curl -sS -o "$2" -w '%{http_code}' --max-time 5 \
+  curl -sS -o "$2" -w '%{http_code}' --max-time 5 --max-filesize "$HEALTH_MAX_BYTES" \
     -H @"$STATE/auth-header" "http://127.0.0.1:$1/v1/system/health" 2>/dev/null || true
+  if [[ -f $2 ]]; then truncate -s "<$HEALTH_MAX_BYTES" -- "$2"; fi
+}
+
+# --- one volent up/down at a time ------------------------------------------------
+
+# up and down both rebuild or delete $STATE, so they never overlap. The lock is
+# an open file descriptor (9); QEMU and the log keeper are started with it
+# closed, so a running node does not hold it.
+LOCK="${STATE%/*}/lock"
+take_lock() { # take_lock <wait-seconds>
+  mkdir -p -- "${LOCK%/*}"
+  exec 9>"$LOCK"
+  flock -n 9 && return 0
+  (($1 > 0)) || die "another 'volent up' or 'volent down' is running; try again when it finishes."
+  say "waiting for another 'volent up' or 'volent down' to finish (up to $1s)..."
+  flock -w "$1" 9 || die "another 'volent up' or 'volent down' is still running after $1s."
+}
+
+# --- the console log stays small ---------------------------------------------------
+
+# The guest writes the console log, so it is rotated: once serial.log passes
+# 4 MiB it becomes serial.log.1 (replacing the older one) and starts again.
+# QEMU appends (append=on), so emptying the file in place is safe.
+SERIAL_MAX_BYTES=$((4 * 1024 * 1024))
+start_log_keeper() { # start_log_keeper <qemu-pid>
+  local qpid=$1 log="$STATE/serial.log"
+  (
+    trap '' HUP
+    while kill -0 "$qpid" 2>/dev/null; do
+      if (( $(stat -c%s -- "$log" 2>/dev/null || echo 0) > SERIAL_MAX_BYTES )); then
+        cp -f -- "$log" "$log.1.tmp" && mv -f -- "$log.1.tmp" "$log.1"
+        truncate -s 0 -- "$log"
+      fi
+      sleep 1
+    done
+  ) 9>&- </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" >"$STATE/logkeeper.pid"
+  disown
 }
 
 # --- finding and verifying an image -------------------------------------------
@@ -387,6 +427,7 @@ cmd_up() {
     esac
   done
 
+  take_lock 0
   if pid=$(node_pid); then
     say "already running (pid $pid) -- see: volent status"
     return 0
@@ -405,8 +446,21 @@ cmd_up() {
   mkdir -p -- "$STATE"
   chmod 700 -- "$STATE"
 
-  # The original image is never written: the node runs on a qcow2 overlay.
-  qemu-img create -q -f qcow2 -F "$IMG_FMT" -b "$IMG_DISK" "$STATE/disk.qcow2"
+  # QEMU must read exactly the bytes that were verified, so the disk is copied
+  # into this node's private directory (a reflink where the filesystem allows
+  # it), the copy is made read-only and checked again, and the node boots from
+  # the copy. Changing the original afterwards changes nothing here.
+  local base="$STATE/base.$IMG_FMT" got
+  say "pinning the verified disk for this node..."
+  cp --reflink=auto -- "$IMG_DISK" "$base"
+  chmod 400 -- "$base"
+  got=$(sha256sum -- "$base" | cut -d' ' -f1)
+  [[ $got == "$IMG_SHA" ]] \
+    || refuse "the disk changed while it was being copied." "verified $IMG_SHA" "copied   $got"
+  printf '%s\n' "$IMG_DISK" >"$STATE/image"
+
+  # The pinned disk is never written: the node runs on a qcow2 overlay.
+  qemu-img create -q -f qcow2 -F "$IMG_FMT" -b "$base" "$STATE/disk.qcow2"
   cp -- "$OVMF_VARS" "$STATE/vars.fd"
 
   # A fresh API credential per boot. The node learns it the way it would in a
@@ -422,7 +476,6 @@ cmd_up() {
 
   port=$(pick_port)
   printf '%s\n' "$port" >"$STATE/port"
-  printf '%s\n' "$IMG_DISK" >"$STATE/image"
   : >"$STATE/serial.log"
 
   say "booting on KVM ($CPUS vCPU, ${MEM_MB} MiB); control API -> 127.0.0.1:$port"
@@ -437,11 +490,12 @@ cmd_up() {
     -netdev "user,id=n0,net=169.254.169.0/24,guestfwd=tcp:169.254.169.254:80-cmd:$SELF_DIR/volent-imds $STATE,hostfwd=tcp:127.0.0.1:$port-:$GUEST_API_PORT" \
     -device virtio-net-pci,netdev=n0 \
     -display none -monitor none \
-    -serial "file:$STATE/serial.log" \
-    -pidfile "$STATE/qemu.pid" -daemonize \
+    -chardev "file,id=ser0,path=$STATE/serial.log,append=on" -serial chardev:ser0 \
+    -pidfile "$STATE/qemu.pid" -daemonize 9>&- \
     || die "QEMU did not start (see the message above)."
 
   pid=$(node_pid) || die "QEMU started but is not running; see: volent logs"
+  start_log_keeper "$pid"
   say "QEMU pid $pid; waiting for the node to report healthy (up to ${HEALTH_TIMEOUT}s)..."
 
   for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
@@ -519,14 +573,15 @@ cmd_logs() {
   [[ -f $STATE/serial.log ]] || die "no console log yet; start a node with: volent up"
   # The firmware writes terminal control sequences to the console; drop them.
   if ((follow)); then
-    tail -n "$n" -f -- "$STATE/serial.log" | sed -u 's/\x1b\[[0-9;=?]*[A-Za-z]//g'
+    tail -n "$n" -F -- "$STATE/serial.log" 2>/dev/null | sed -u 's/\x1b\[[0-9;=?]*[A-Za-z]//g'
   else
-    tail -n "$n" -- "$STATE/serial.log" | sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g'
+    cat -- "$STATE/serial.log.1" "$STATE/serial.log" 2>/dev/null | tail -n "$n" | sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g'
   fi
 }
 
 cmd_down() {
   local pid i
+  take_lock $((HEALTH_TIMEOUT + 30))
   if pid=$(node_pid); then
     say "stopping QEMU (pid $pid)..."
     kill -TERM "$pid"
@@ -540,7 +595,7 @@ cmd_down() {
     say "not running"
   fi
   # Throw the scratch disk and the credential away; keep the console log.
-  [[ -d $STATE ]] && find "$STATE" -mindepth 1 -maxdepth 1 ! -name serial.log -exec rm -rf -- {} +
+  [[ -d $STATE ]] && find "$STATE" -mindepth 1 -maxdepth 1 ! -name serial.log ! -name serial.log.1 -exec rm -rf -- {} +
   say "stopped; scratch disk and credential removed (last console log kept: volent logs)"
   notify "Node stopped"
 }
