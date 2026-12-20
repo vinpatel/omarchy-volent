@@ -7,6 +7,9 @@ import qs.Ui
 // A small VOLENT indicator for the Omarchy bar. It only reads `volent status
 // --short`; starting and stopping happen in a terminal, where the image
 // verification and the development-keys notice can be read.
+//   left click    start a node, or show its status when one is running
+//   right click   stop the running node
+//   middle click  follow the node's console log
 BarWidget {
   id: root
   moduleName: "volent"
@@ -21,10 +24,20 @@ BarWidget {
     if (!statusProc.running) statusProc.running = true
   }
 
-  function openTerminal() {
-    var action = root.nodeState === "down" ? "up" : "status"
+  function run(action) {
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation",
                    "'" + root.cli + "' " + action])
+    fast.kick()
+  }
+
+  function onButton(buttonCode) {
+    if (buttonCode === Qt.RightButton) {
+      if (root.nodeState !== "down") root.run("down")
+    } else if (buttonCode === Qt.MiddleButton) {
+      root.run("logs -f")
+    } else {
+      root.run(root.nodeState === "down" ? "up" : "status")
+    }
   }
 
   implicitWidth: button.implicitWidth
@@ -40,6 +53,17 @@ BarWidget {
         root.where = parts.length > 1 ? parts[1] : ""
       }
     }
+  }
+
+  // After a click, check every 2 s for half a minute so the icon follows the
+  // node as it starts or stops; otherwise every 10 s.
+  Timer {
+    id: fast
+    interval: 2000
+    repeat: true
+    property int ticks: 0
+    onTriggered: { root.refresh(); if (--ticks <= 0) stop() }
+    function kick() { ticks = 15; start() }
   }
 
   Timer {
@@ -58,11 +82,13 @@ BarWidget {
     slotSize: Style.bar.statusSlot
     fontSize: Style.font.caption
     dimmed: root.nodeState !== "up"
-    tooltipText: root.nodeState === "up" ? "VOLENT node on " + root.where + " (click for status)"
-      : root.nodeState === "starting" ? "VOLENT node starting on " + root.where
-      : "VOLENT: no node running (click to start)"
+    tooltipText: root.nodeState === "up"
+        ? "VOLENT is running on " + root.where + "\nClick: status  ·  Right-click: stop  ·  Middle-click: log"
+      : root.nodeState === "starting"
+        ? "VOLENT is starting on " + root.where + "\nRight-click: stop  ·  Middle-click: log"
+      : "VOLENT is not running\nClick: start a node"
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.LeftButton) root.openTerminal()
+      root.onButton(buttonCode)
       root.refresh()
     }
   }

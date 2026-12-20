@@ -21,7 +21,7 @@ volent up       # first run: offers the public preview; then verifies it, boots 
 volent status   # where it is running and what it reports
 ```
 
-`volent` needs to be on your PATH first: see [Install](#install).
+Or skip the terminal: click the VOLENT icon in the bar.
 
 ## What happens when an agent misbehaves
 
@@ -116,24 +116,42 @@ Put the three files you receive in `~/.local/share/volent/images/`, or anywhere 
 
 ## Install
 
-Needs `qemu-system-x86_64`, `qemu-img` and UEFI firmware (on Omarchy:
-`sudo pacman -S --needed qemu-base edk2-ovmf`), plus `openssl`, `curl` and coreutils.
+On Omarchy, one command:
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
-ln -s ~/.config/omarchy/plugins/dev.volent.omarchy/bin/volent ~/.local/bin/volent
 ```
 
-The plugin also adds a bar indicator: it shows whether a volary is running, and clicking
-it runs `volent up` (or `volent status` if one is up). Everything it writes lives under
+A VOLENT icon appears in the bar:
+
+| click | what happens |
+|---|---|
+| left | starts a node (first time: offers the preview image), or shows its status |
+| right | stops the node |
+| middle | follows the node's console log |
+
+The first time it runs in a terminal, `volent` offers to add itself to `~/.local/bin` so
+you can type `volent` anywhere. Say no and the bar icon still works.
+
+It needs KVM and QEMU. If they are missing, `volent up` says so and prints the fix
+(on Omarchy: `sudo pacman -S --needed qemu-base edk2-ovmf`). It also uses `openssl`,
+`curl` and coreutils, which Omarchy already has. Everything it writes lives under
 `~/.local/state/volent`.
 
 Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 2048),
 `VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`,
+`VOLENT_NO_LINK=1` (never offer the `~/.local/bin` link),
 `VOLENT_PREVIEW_URL` (where `fetch` looks; the signature check does not depend on it).
 
-To remove: `volent down`, `omarchy plugin remove dev.volent.omarchy`,
-`rm -f ~/.local/bin/volent`. Images in `~/.local/share/volent/images/` are left alone.
+## Remove
+
+```sh
+volent down
+omarchy plugin remove dev.volent.omarchy
+rm -f ~/.local/bin/volent
+```
+
+Images in `~/.local/share/volent/images/` are left alone; delete that folder to free the space.
 
 ## Licence
 

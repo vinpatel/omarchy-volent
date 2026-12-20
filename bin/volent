@@ -331,6 +331,25 @@ check_host() {
   [[ -n $OVMF_CODE ]] || die "no UEFI firmware found. On Omarchy: sudo pacman -S --needed edk2-ovmf"
 }
 
+# After `omarchy plugin add` the CLI lives inside the plugin folder. In a terminal,
+# offer once to link it into ~/.local/bin so `volent` works anywhere. Never
+# replaces a file that is already there; a "no" is remembered.
+offer_command() {
+  local bin="$HOME/.local/bin" flag="${XDG_STATE_HOME:-$HOME/.local/state}/volent/no-link" self ans
+  [[ -t 0 && -t 1 && -z ${VOLENT_NO_LINK:-} ]] || return 0
+  self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  [[ $(command -v volent 2>/dev/null | xargs -r readlink -f --) == "$self" ]] && return 0
+  [[ -e $bin/volent || -L $bin/volent || -e $flag ]] && return 0
+  read -r -p "Add the 'volent' command to $bin so you can type it in any terminal? [Y/n] " ans
+  if [[ -z $ans || $ans == [yY]* ]]; then
+    mkdir -p -- "$bin" && ln -s -- "$self" "$bin/volent" && say "added: $bin/volent"
+    [[ :$PATH: == *":$bin:"* ]] || say "note: $bin is not on your PATH yet; open a new terminal or add it"
+  else
+    mkdir -p -- "${flag%/*}" && : >"$flag"
+    say "ok, not added (the bar icon still works)"
+  fi
+}
+
 port_free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 pick_port() {
@@ -344,6 +363,7 @@ pick_port() {
 # --- commands ------------------------------------------------------------------
 
 cmd_up() {
+  offer_command
   local image_arg="" port pid t0 code i
   while (($#)); do
     case $1 in
@@ -434,8 +454,12 @@ EOF
 cmd_status() {
   local short=0 pid port code
   [[ ${1:-} == --short ]] && short=1
+  ((short)) || offer_command
   if ! pid=$(node_pid); then
-    if ((short)); then echo down; else say "not running"; fi
+    if ((short)); then echo down; else
+      say "not running"
+      say "start one with: volent up   (or left-click the VOLENT icon in the bar)"
+    fi
     return 3
   fi
   port=$(<"$STATE/port")
@@ -445,13 +469,27 @@ cmd_status() {
     if [[ $code == 200 ]]; then echo "up 127.0.0.1:$port"; else echo "starting 127.0.0.1:$port"; fi
     return 0
   fi
-  say "running: pid $pid, control API http://127.0.0.1:$port"
-  say "image:   $(<"$STATE/image")"
+  local h agents up_ms used total
   if [[ $code == 200 ]]; then
-    say "health:  $(<"$WORK/h.json")"
+    h=$(<"$WORK/h.json")
+    agents=$(sed -n 's/.*"agents":\([0-9]*\).*/\1/p' <<<"$h")
+    up_ms=$(sed -n 's/.*"uptime_ms":\([0-9]*\).*/\1/p' <<<"$h")
+    used=$(sed -n 's/.*"used_bytes":\([0-9]*\).*/\1/p' <<<"$h")
+    total=$(sed -n 's/.*"total_bytes":\([0-9]*\).*/\1/p' <<<"$h")
+    printf '\n  VOLENT is running and healthy.\n\n'
+    printf '  agents        %s\n' "${agents:-?}"
+    [[ -n $up_ms ]] && printf '  up for        %s\n' "$(fmt_secs $((up_ms / 1000)))"
+    [[ -n $used && -n $total ]] && printf '  memory        %s MB used of %s MB\n' $((used / 1048576)) $((total / 1048576))
   else
-    say "health:  not answering yet (HTTP ${code:-none})"
+    printf '\n  VOLENT is starting (not answering yet, HTTP %s).\n\n' "${code:-none}"
   fi
+  printf '  control API   http://127.0.0.1:%s   (loopback only)\n' "$port"
+  printf '  credential    %s/auth-header\n' "$STATE"
+  printf '  image         %s\n' "$(<"$STATE/image")"
+  printf '  console log   volent logs -f\n'
+  printf '  stop          volent down   (or right-click the bar icon)\n\n'
+  [[ -n ${h:-} ]] && say "raw health: $h"
+  return 0
 }
 
 cmd_logs() {
@@ -513,6 +551,13 @@ anything on your behalf.)
 
 EOF
   open_url "$CONTACT_URL"
+}
+
+fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
+  local t=$1
+  if ((t >= 3600)); then printf '%dh %02dm' $((t / 3600)) $((t % 3600 / 60))
+  elif ((t >= 60)); then printf '%dm %02ds' $((t / 60)) $((t % 60))
+  else printf '%ds' "$t"; fi
 }
 
 usage() {
