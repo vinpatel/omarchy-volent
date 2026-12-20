@@ -335,7 +335,7 @@ check_host() {
   for t in qemu-system-x86_64 qemu-img openssl sha256sum curl base64; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
-  ((${#missing[@]} == 0)) || die "missing: ${missing[*]}. On Omarchy: sudo pacman -S --needed qemu-base edk2-ovmf"
+  ((${#missing[@]} == 0)) || die "missing: ${missing[*]}. Install the Arch packages qemu-base and edk2-ovmf, then run this again."
   [[ -r /dev/kvm && -w /dev/kvm ]] \
     || die "/dev/kvm is not usable by $(id -un). VOLENT needs hardware virtualization (KVM): enable VT-x/AMD-V in firmware, and check the kvm group."
   for t in /usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF; do
@@ -343,7 +343,7 @@ check_host() {
       OVMF_CODE=$t/OVMF_CODE.4m.fd; OVMF_VARS=$t/OVMF_VARS.4m.fd; break
     fi
   done
-  [[ -n $OVMF_CODE ]] || die "no UEFI firmware found. On Omarchy: sudo pacman -S --needed edk2-ovmf"
+  [[ -n $OVMF_CODE ]] || die "no UEFI firmware found. Install the Arch package edk2-ovmf, then run this again."
 }
 
 # After `omarchy plugin add` the CLI lives inside the plugin folder. In a terminal,

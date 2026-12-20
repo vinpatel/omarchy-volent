@@ -134,7 +134,7 @@ The first time it runs in a terminal, `volent` offers to add itself to `~/.local
 you can type `volent` anywhere. Say no and the bar icon still works.
 
 It needs KVM and QEMU. If they are missing, `volent up` says so and prints the fix
-(on Omarchy: `sudo pacman -S --needed qemu-base edk2-ovmf`). It also uses `openssl`,
+(on Omarchy, install the Arch packages `qemu-base` and `edk2-ovmf`). It also uses `openssl`,
 `curl` and coreutils, which Omarchy already has. Everything it writes lives under
 `~/.local/state/volent`.
 
