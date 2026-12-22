@@ -8,6 +8,7 @@
 #   volent down                    stop it and throw its scratch disk away
 #   volent verify [--image PATH]   verify only; boot nothing
 #   volent request                 ask VOLENT for the image
+#   volent hosted                  an always-on volary we run for you (paid)
 #
 # Runs as you. The one system change it makes is adding QEMU and UEFI
 # firmware when they are missing, with your password. Everything else this writes lives under
@@ -29,6 +30,7 @@ SIGNUP_URL="https://app.volent.dev/signup"
 PREVIEW_URL="${VOLENT_PREVIEW_URL:-https://github.com/vinpatel/omarchy-volent/releases/download/preview}"
 PREVIEW_MAX_BYTES=$((2 * 1024 * 1024 * 1024))
 CONTACT_URL="https://volent.dev/pricing/#contact"
+HOSTED_URL="https://volent.dev/pricing/#sizes"
 GUEST_API_PORT=8080           # where the node's control API listens inside the guest
 PORT_BASE="${VOLENT_PORT:-47800}"
 MEM_MB="${VOLENT_MEM_MB:-2048}"
@@ -637,6 +639,7 @@ cmd_status() {
   printf '  image         %s\n' "$(<"$STATE/image")"
   printf '  console log   volent logs -f\n'
   printf '  stop          volent down   (or right-click the bar icon)\n\n'
+  printf '  Want it always on? We can run one for you: volent hosted\n\n'
   [[ -n ${h:-} ]] && say "raw health: $h"
   return 0
 }
@@ -706,6 +709,21 @@ EOF
   open_url "$CONTACT_URL"
 }
 
+cmd_hosted() {
+  cat <<EOF
+
+This volary runs on your machine and stops when it does. For one that
+stays on, we can host it for you: its own VM, from \$29 a month, billed
+monthly, cancel any time. Sizes and prices:
+
+  $HOSTED_URL
+
+(This command only opens that page; it sends nothing on your behalf.)
+
+EOF
+  open_url "$HOSTED_URL"
+}
+
 fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
   local t=$1
   if ((t >= 3600)); then printf '%dh %02dm' $((t / 3600)) $((t % 3600 / 60))
@@ -728,6 +746,7 @@ main() {
     verify) cmd_verify "$@" ;;
     fetch) cmd_fetch "$@" ;;
     request) cmd_request "$@" ;;
+    hosted) cmd_hosted "$@" ;;
     help | -h | --help) usage ;;
     *) usage >&2; exit 2 ;;
   esac

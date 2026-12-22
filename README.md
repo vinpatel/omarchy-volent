@@ -27,6 +27,12 @@ Then click the VOLENT icon in the bar. That is all: the first time, it
 
 After that, `volent status` shows where it runs and what it reports, and `volent down` stops it.
 
+## Want it always on?
+
+The volary above runs on your machine and stops when it does. We can host one for you
+instead: its own VM, not shared with other customers, from $29 a month, billed monthly,
+cancel any time. Sizes and prices: <https://volent.dev/pricing/#sizes>, or run `volent hosted`.
+
 ## What happens when an agent misbehaves
 
 - **It tries to reach somewhere it shouldn't.** Every outbound call goes through one
@@ -72,6 +78,7 @@ vLLM, Ollama. A mock model is built in for tests that need no key.
 | `volent down` | stops it and deletes its scratch disk and credential |
 | `volent verify [--image PATH\|DIR]` | the verification step alone; boots nothing |
 | `volent request` | opens the contact form for getting the image |
+| `volent hosted` | opens the page for an always-on volary we host for you (paid) |
 
 Before booting, `volent up` checks that the image manifest's ed25519 signature verifies
 against a public key pinned in `bin/volent` (never downloaded), and that the disk's sha256
