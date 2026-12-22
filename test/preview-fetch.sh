@@ -36,6 +36,12 @@ ls -a $T/images | grep -q incoming && bad "staging dir left behind" || ok "no st
 $V up > t1u.out 2>&1 && grep -q "healthy after" t1u.out && grep -q "DEVELOPMENT" t1u.out && ok "up boots the fetched preview to healthy ($(grep -o 'healthy after [0-9]*s' t1u.out))" || { bad "up"; tail -8 t1u.out; }
 $V down >/dev/null 2>&1
 
+echo "== 1b the default images folder sits under ~/.local: a dot in a parent folder must not hide the image"
+mkdir -p $T/home/.local/share/volent && cp -a $T/images $T/home/.local/share/volent/images
+VOLENT_IMAGES_DIR=$T/home/.local/share/volent/images $V up > t1b.out 2>&1 && grep -q "healthy after" t1b.out \
+  && ok "up finds the image under a dot folder" || { bad "dot folder"; tail -5 t1b.out; }
+$V down >/dev/null 2>&1
+
 echo "== 2 second fetch is a no-op"
 $V fetch --yes > t2.out 2>&1 && grep -q "already have" t2.out && ok "already up to date" || { bad "no-op"; tail -3 t2.out; }
 

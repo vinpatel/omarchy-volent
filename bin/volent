@@ -9,8 +9,8 @@
 #   volent verify [--image PATH]   verify only; boot nothing
 #   volent request                 ask VOLENT for the image
 #
-# Runs as you. The one system change it can make is adding QEMU and UEFI
-# firmware, and only after asking. Everything else this writes lives under
+# Runs as you. The one system change it makes is adding QEMU and UEFI
+# firmware when they are missing, with your password. Everything else this writes lives under
 # ~/.local/state/volent; images are read from ~/.local/share/volent/images.
 
 set -euo pipefail
@@ -196,8 +196,9 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
     where=$(dirname -- "$where")
   fi
   [[ -d $where ]] || return 1
-  # Hidden entries are skipped: .incoming.* is a download in progress.
-  mapfile -t found < <(find "$where" -maxdepth 2 -not -path '*/.*' -type f -name '*.manifest' | sort)
+  # Hidden entries under $where are skipped (.incoming.* is a download in progress).
+  # Match names, not the whole path: the default folder is under ~/.local itself.
+  mapfile -t found < <(find "$where" -mindepth 1 -maxdepth 2 -name '.*' -prune -o -type f -name '*.manifest' -print | sort)
   case ${#found[@]} in
     0) return 1 ;;
     1) printf '%s\n' "${found[0]}" ;;
@@ -206,6 +207,14 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
 }
 
 no_image() {
+  # In a terminal (the bar icon opens one), `volent up` with no image fetches the
+  # public preview: starting one is the request. Scripts get the message below
+  # instead, so nothing downloads unseen. VOLENT_NO_FETCH=1 turns this off.
+  if [[ -t 0 && -t 1 && -z ${VOLENT_NO_FETCH:-} ]]; then
+    say "no image here yet; fetching the public preview (about 130 MB, verified before use)..."
+    cmd_fetch --yes && return 0
+    exit 1
+  fi
   cat <<EOF
 
 No VOLENT image on this machine yet ($IMAGES_DIR is empty). Two ways to get one:
@@ -216,13 +225,6 @@ No VOLENT image on this machine yet ($IMAGES_DIR is empty). Two ways to get one:
        $SIGNUP_URL
 
 EOF
-  if [[ -t 0 && -t 1 ]]; then
-    local ans
-    read -r -p "Fetch the public preview now? [y/N] " ans
-    if [[ $ans == [yY]* ]]; then
-      cmd_fetch --yes && return 0
-    fi
-  fi
   exit 1
 }
 
@@ -436,20 +438,16 @@ find_ovmf() {
   return 1
 }
 
-# A fresh Omarchy has no QEMU or UEFI firmware. In a terminal, offer to add the
-# two Arch packages with Omarchy's own package helper, which asks for your
-# password itself; otherwise say what to install and stop.
+# A fresh Omarchy has no QEMU or UEFI firmware. In a terminal, add the two Arch
+# packages with Omarchy's own package helper, which asks for your password
+# itself; otherwise (or with VOLENT_NO_INSTALL=1) say what to install and stop.
 offer_packages() { # offer_packages <pkg>...
-  local ans
-  if [[ -t 0 && -t 1 ]] && command -v omarchy-pkg-add >/dev/null 2>&1; then
-    printf '\n  VOLENT runs the volary under QEMU with UEFI firmware. This machine is missing\n'
-    printf '  the Arch packages: %s\n\n' "$*"
-    read -r -p "Install them now with Omarchy's package helper (asks for your password)? [Y/n] " ans
-    if [[ ! $ans =~ ^[Nn] ]]; then
-      omarchy-pkg-add "$@" || die "the package install did not finish. Install $* yourself, then run this again."
-      hash -r
-      return 0
-    fi
+  if [[ -t 0 && -t 1 && -z ${VOLENT_NO_INSTALL:-} ]] && command -v omarchy-pkg-add >/dev/null 2>&1; then
+    printf '\n  VOLENT runs the volary under QEMU with UEFI firmware. Adding the Arch packages\n'
+    printf '  %s with Omarchy'"'"'s package helper; it asks for your password.\n\n' "$*"
+    omarchy-pkg-add "$@" || die "the package install did not finish. Install $* yourself, then run this again."
+    hash -r
+    return 0
   fi
   die "missing the Arch packages $*. Install them, then run this again."
 }
@@ -471,22 +469,16 @@ check_host() {
 }
 
 # After `omarchy plugin add` the CLI lives inside the plugin folder. In a terminal,
-# offer once to link it into ~/.local/bin so `volent` works anywhere. Never
-# replaces a file that is already there; a "no" is remembered.
+# link it once into ~/.local/bin so `volent` works anywhere. Never replaces a file
+# that is already there. VOLENT_NO_LINK=1 turns this off.
 offer_command() {
-  local bin="$HOME/.local/bin" flag="${XDG_STATE_HOME:-$HOME/.local/state}/volent/no-link" self ans
+  local bin="$HOME/.local/bin" flag="${XDG_STATE_HOME:-$HOME/.local/state}/volent/no-link" self
   [[ -t 0 && -t 1 && -z ${VOLENT_NO_LINK:-} ]] || return 0
   self=$(readlink -f -- "${BASH_SOURCE[0]}")
   [[ $(command -v volent 2>/dev/null | xargs -r readlink -f --) == "$self" ]] && return 0
   [[ -e $bin/volent || -L $bin/volent || -e $flag ]] && return 0
-  read -r -p "Add the 'volent' command to $bin so you can type it in any terminal? [Y/n] " ans
-  if [[ -z $ans || $ans == [yY]* ]]; then
-    mkdir -p -- "$bin" && ln -s -- "$self" "$bin/volent" && say "added: $bin/volent"
-    [[ :$PATH: == *":$bin:"* ]] || say "note: $bin is not on your PATH yet; open a new terminal or add it"
-  else
-    mkdir -p -- "${flag%/*}" && : >"$flag"
-    say "ok, not added (the bar icon still works)"
-  fi
+  mkdir -p -- "$bin" && ln -s -- "$self" "$bin/volent" && say "added the volent command: $bin/volent"
+  [[ :$PATH: == *":$bin:"* ]] || say "note: $bin is not on your PATH yet; open a new terminal or add it"
 }
 
 port_free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }

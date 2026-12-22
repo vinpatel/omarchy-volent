@@ -19,11 +19,11 @@ machine under KVM, as your user.
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
 ```
 
-Then click the VOLENT icon in the bar. The first time, it:
+Then click the VOLENT icon in the bar. That is all: the first time, it
 
-1. offers to install QEMU and UEFI firmware if this machine lacks them (a fresh Omarchy does);
-2. offers to add the `volent` command to `~/.local/bin`;
-3. offers the public preview image, verifies its signature, boots it, and waits until it is healthy.
+1. adds QEMU and UEFI firmware if this machine lacks them (a fresh Omarchy does; Omarchy asks for your password);
+2. adds the `volent` command to `~/.local/bin`;
+3. downloads the public preview image, verifies its signature, boots it, and waits until it is healthy.
 
 After that, `volent status` shows where it runs and what it reports, and `volent down` stops it.
 
@@ -85,10 +85,10 @@ curl -H @"$HOME/.local/state/volent/node/auth-header" http://127.0.0.1:47800/v1/
 
 ## Getting the image
 
-**The public preview.** Run `volent fetch`, or answer `y` when `volent up` finds no image.
-The preview is the 1.0.0 image signed with development keys (see Limits), so treat it as a local trial,
-not a production trust anchor. It is about 130 MB, and nothing is downloaded without asking: run
-`volent fetch --yes` to skip the question in scripts.
+**The public preview.** In a terminal, `volent up` (and the bar icon) downloads it when no image is here yet; `volent fetch`
+gets it on its own. The preview is the 1.0.0 image signed with development keys (see Limits), so treat it
+as a local trial, not a production trust anchor. It is about 130 MB. `VOLENT_NO_FETCH=1` stops `up` from
+downloading it, and `volent fetch` on its own asks first (`--yes` skips the question in scripts).
 
 Nothing downloaded is trusted until it checks out:
 
@@ -130,22 +130,22 @@ A VOLENT icon appears in the bar:
 
 | click | what happens |
 |---|---|
-| left | starts a node (first time: offers the preview image), or shows its status |
+| left | starts a node (first time: sets everything up, see Try it), or shows its status |
 | right | stops the node |
 | middle | follows the node's console log |
 
-The first time it runs in a terminal, `volent` offers to add itself to `~/.local/bin` so
-you can type `volent` anywhere. Say no and the bar icon still works.
+The first time it runs in a terminal, `volent` adds itself to `~/.local/bin` so you can type
+`volent` anywhere (never over an existing file; `VOLENT_NO_LINK=1` turns this off).
 
-It needs KVM and QEMU. If QEMU or its UEFI firmware is missing, `volent up` offers to add the
-Arch packages `qemu-base` and `edk2-ovmf` with Omarchy's own package helper, which asks for your
-password. Say no, or run it outside a terminal, and it prints what to install instead. It also uses `openssl`,
+It needs KVM and QEMU. If QEMU or its UEFI firmware is missing, `volent up` adds the Arch
+packages `qemu-base` and `edk2-ovmf` with Omarchy's own package helper, which asks for your
+password. Outside a terminal, or with `VOLENT_NO_INSTALL=1`, it prints what to install instead. It also uses `openssl`,
 `curl` and coreutils, which Omarchy already has. Everything it writes lives under
 `~/.local/state/volent`.
 
 Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 2048),
 `VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`,
-`VOLENT_NO_LINK=1` (never offer the `~/.local/bin` link),
+`VOLENT_NO_LINK=1` (no `~/.local/bin` link), `VOLENT_NO_FETCH=1`, `VOLENT_NO_INSTALL=1`,
 `VOLENT_PREVIEW_URL` (where `fetch` looks; the signature check does not depend on it).
 
 ## Remove
