@@ -4,7 +4,7 @@
   "name": "VOLENT",
   "version": "0.1.1",
   "author": "Vin Patel",
-  "description": "Run AI agents on your own machine, free, in a sealed VM: every outbound call passes one deny-by-default gate and every run ends with a signed record. Click the bar icon once and it adds QEMU, downloads and verifies the signed image, and boots it in seconds. Right-click stops it.",
+  "description": "A safe place to run AI agents on your own computer, free. Agents work inside a locked box: they can't touch your files or send anything to a site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a record you can check, and work picks up where it stopped after a crash. One click in the bar sets it up; right-click stops it.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
