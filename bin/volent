@@ -8,6 +8,8 @@
 #   volent down                    stop it and throw its scratch disk away
 #   volent verify [--image PATH]   verify only; boot nothing
 #   volent request                 ask VOLENT for the image
+#   volent link                    see and control this volary from your free account
+#   volent unlink                  stop connecting this machine to your account
 #
 # Runs as you. The one system change it makes is adding QEMU and UEFI
 # firmware when they are missing, with your password. Everything else this writes lives under
@@ -598,6 +600,11 @@ VOLENT is up -- healthy after $(( $(date +%s) - t0 ))s.
 EOF
   LAUNCHING=0
   notify "Node is up on 127.0.0.1:$port"
+  # First run in a terminal: offer the free account link (see and control it
+  # from any browser). Skipped when linked, without a terminal, or VOLENT_NO_ACCOUNT=1.
+  if [[ -t 0 && -t 1 && -z ${VOLENT_NO_ACCOUNT:-} ]] && ! linked && command -v jq >/dev/null 2>&1; then
+    (cmd_link) || true
+  fi
 }
 
 cmd_status() {
@@ -706,6 +713,207 @@ EOF
   open_url "$CONTACT_URL"
 }
 
+# --- your account: link this machine to app.volent.dev -------------------------
+#
+# The volary stays on this machine; the account only shows and steers it. This
+# machine connects OUT to Control (HTTPS long-poll); nothing connects in. The
+# agent runs only `up`, `down`, or a call under /v1/ against the local volary's
+# own loopback API, with the credential kept here.
+
+CONTROL_URL="${VOLENT_CONTROL_URL:-https://app.volent.dev}"
+LINK_FILE="${STATE%/*}/link"            # the machine token, mode 600
+AGENT_UNIT="volent-agent.service"
+
+control_url_ok() {
+  [[ $CONTROL_URL =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ || $CONTROL_URL =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]]
+}
+
+cpost() { # cpost <path> <json-file> <out-file> [token] -> HTTP status
+  local auth=()
+  [[ -n ${4:-} ]] && auth=(-H "authorization: Bearer $4")
+  curl -sS -o "$3" -w '%{http_code}' --max-time "${CPOST_TIMEOUT:-40}" --max-filesize 4194304 \
+    --proto '=https,http' -H 'content-type: application/json' "${auth[@]}" \
+    --data-binary @"$2" "$CONTROL_URL$1" 2>/dev/null || echo 000
+}
+
+linked() { [[ -s $LINK_FILE ]]; }
+
+need_jq() { command -v jq >/dev/null 2>&1 || die "linking needs jq (Omarchy has it; elsewhere install the package jq)."; }
+
+cmd_link() {
+  need_jq
+  control_url_ok || die "VOLENT_CONTROL_URL must be https:// (or http://127.0.0.1 for tests)"
+  if linked; then
+    say "this machine is already linked to $CONTROL_URL (volent unlink to undo)"
+    start_agent
+    return 0
+  fi
+  local t name code r dev ucode url i
+  t=$(mktemp -d); LINK_TMP=$t; trap 'rm -rf "$LINK_TMP"' EXIT
+  name=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo my-machine)
+  jq -n --arg m "$name" '{machine: $m}' >"$t/req"
+  code=$(cpost /api/link/start "$t/req" "$t/res")
+  [[ $code == 200 ]] || die "could not reach $CONTROL_URL to link (HTTP $code). Try again later: volent link"
+  dev=$(jq -r .device_code "$t/res"); ucode=$(jq -r .user_code "$t/res"); url=$(jq -r .verify_url "$t/res")
+  [[ $ucode =~ ^[A-Z0-9]{4}-[A-Z0-9]{4}$ && $url == "$CONTROL_URL"/link/* ]] || die "unexpected answer from $CONTROL_URL"
+  cat <<EOF
+
+  Link this machine to your free VOLENT account, to see its status and start,
+  stop and manage it from any browser. The volary keeps running here.
+
+    1. Open   $url
+    2. Sign up (free) or log in, then press "Link this machine".
+    3. Check the page shows this code:  $ucode
+
+  Waiting for you (up to 15 minutes; Ctrl-C to skip, and run volent link later)...
+EOF
+  open_url "$url"
+  jq -n --arg d "$dev" '{device_code: $d}' >"$t/req"
+  for ((i = 0; i < 300; i++)); do
+    sleep 3
+    code=$(cpost /api/link/collect "$t/req" "$t/res")
+    case $code in
+      200)
+        mkdir -p -- "${LINK_FILE%/*}"
+        (umask 077; jq -r .token "$t/res" >"$LINK_FILE.new") && mv -f -- "$LINK_FILE.new" "$LINK_FILE"
+        printf '%s\n' "$CONTROL_URL" >"${LINK_FILE}.url"
+        say "linked as $(jq -r .host "$t/res"). It shows in your fleet at $CONTROL_URL"
+        start_agent
+        return 0 ;;
+      202 | 000) ;;
+      *) die "the link code expired or was refused. Run volent link for a new one." ;;
+    esac
+  done
+  die "no approval within 15 minutes. Run volent link when you are ready."
+}
+
+cmd_unlink() {
+  stop_agent
+  rm -f -- "$LINK_FILE" "$LINK_FILE.url"
+  say "unlinked: this machine no longer connects to your account (remove it there too: delete its volary)"
+}
+
+# The agent runs as a systemd user service, so it is there after every login
+# and app.volent.dev can start the volary too. Without systemd it runs in the
+# background of this session.
+start_agent() {
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" self
+  self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p -- "$unit_dir"
+    cat >"$unit_dir/$AGENT_UNIT" <<EOF
+[Unit]
+Description=VOLENT: connects this machine to your account (outbound only)
+After=network-online.target
+
+[Service]
+ExecStart="$self" agent
+$( [[ -n ${XDG_STATE_HOME:-} ]] && printf 'Environment="XDG_STATE_HOME=%s"\n' "$XDG_STATE_HOME" )
+Restart=always
+RestartSec=15
+# The volary it starts must outlive an agent restart.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload && systemctl --user enable --now "$AGENT_UNIT" >/dev/null 2>&1 \
+      && systemctl --user restart "$AGENT_UNIT" && { say "connected (runs after every login: $AGENT_UNIT)"; return 0; }
+  fi
+  setsid -f "$self" agent >/dev/null 2>&1 </dev/null && say "connected (until you log out; run volent link again after)"
+}
+
+stop_agent() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now "$AGENT_UNIT" >/dev/null 2>&1 || true
+    rm -f -- "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$AGENT_UNIT"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  pkill -f -- "$(readlink -f -- "${BASH_SOURCE[0]}") agent" 2>/dev/null || true
+}
+
+agent_report() { # agent_report <out-json>
+  local state=stopped h='{}' port image="" plugin
+  if node_pid >/dev/null && [[ -s $STATE/port ]]; then
+    port=$(<"$STATE/port")
+    if [[ $(health "$port" "$1.h") == 200 ]] && jq -e . "$1.h" >/dev/null 2>&1; then
+      state=running; h=$(<"$1.h")
+    else
+      state=starting
+    fi
+    [[ -s $STATE/image ]] && image=$(basename -- "$(<"$STATE/image")" | sed -E 's/^volent-//; s/-x86_64.*$//')
+  fi
+  plugin=$(jq -r '.version // ""' "$SELF_DIR/../manifest.json" 2>/dev/null || true)
+  jq -n --arg s "$state" --arg i "$image" --arg p "$plugin" --argjson h "$h" \
+    '{state: $s, image: $i, plugin: $p, os: "omarchy", agents: $h.agents, uptime_ms: $h.uptime_ms,
+      used_bytes: $h.memory.used_bytes, total_bytes: $h.memory.total_bytes}' >"$1"
+}
+
+# One job from Control; writes the reply JSON to $2.
+agent_job() { # agent_job <job-json-file> <reply-file>
+  local kind method path port out ok detail status ctype hdrs=()
+  kind=$(jq -r .kind "$1")
+  case $kind in
+    up | down)
+      if out=$(VOLENT_NO_FETCH=1 VOLENT_NO_INSTALL=1 VOLENT_NO_BROWSER=1 "$(readlink -f -- "${BASH_SOURCE[0]}")" "$kind" </dev/null 2>&1); then ok=true; else ok=false; fi
+      detail=$(printf '%s\n' "$out" | grep -v '^\s*$' | tail -1 | sed 's/^volent: //')
+      jq -n --argjson ok "$ok" --arg d "$detail" '{ok: $ok, detail: $d}' >"$2" ;;
+    api)
+      method=$(jq -r .method "$1"); path=$(jq -r .path "$1")
+      if [[ ! $method =~ ^(GET|POST|PUT|PATCH|DELETE)$ || ! $path =~ ^/v1/[A-Za-z0-9/_.~%-]*(\?[A-Za-z0-9=\&_.~%+,:-]*)?$ || $path == *..* ]]; then
+        jq -n '{status: 400, content_type: "application/json", body_b64: ("{\"title\":\"refused by the machine\"}" | @base64)}' >"$2"; return 0
+      fi
+      if ! node_pid >/dev/null || [[ ! -s $STATE/port ]]; then
+        jq -n '{status: 503, content_type: "application/json", body_b64: ("{\"title\":\"the volary is not running\"}" | @base64)}' >"$2"; return 0
+      fi
+      port=$(<"$STATE/port")
+      while IFS=$'\t' read -r k v; do
+        [[ $k =~ ^(content-type|idempotency-key|accept)$ && $v =~ ^[A-Za-z0-9\ /.+=\;_,-]{1,200}$ ]] && hdrs+=(-H "$k: $v")
+      done < <(jq -r '.headers // {} | to_entries[] | [.key, .value] | @tsv' "$1")
+      jq -r '.body_b64 // ""' "$1" | base64 -d >"$1.body" 2>/dev/null || : >"$1.body"
+      local data=()
+      [[ -s $1.body ]] && data=(--data-binary @"$1.body")
+      read -r status ctype < <(curl -sS -o "$1.out" -w '%{http_code} %{content_type}\n' --max-time 20 --max-filesize 2097152 \
+        -X "$method" -H @"$STATE/auth-header" "${hdrs[@]}" "${data[@]}" "http://127.0.0.1:$port$path" 2>/dev/null || echo "000 x")
+      [[ -f $1.out ]] || : >"$1.out"
+      jq -n --argjson s "${status:-0}" --arg c "${ctype:-}" --rawfile b <(base64 -w0 "$1.out") \
+        '{status: (if $s == 0 then 502 else $s end), content_type: $c, body_b64: $b}' >"$2" ;;
+    *) jq -n '{ok: false, detail: "unknown job"}' >"$2" ;;
+  esac
+}
+
+cmd_agent() {
+  need_jq
+  linked || die "not linked; run volent link"
+  [[ -s ${LINK_FILE}.url ]] && CONTROL_URL=$(<"${LINK_FILE}.url")
+  control_url_ok || die "bad control URL in ${LINK_FILE}.url"
+  local token t code n i back=5
+  token=$(<"$LINK_FILE")
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  while :; do
+    agent_report "$t/report"
+    code=$(cpost /api/machine/poll "$t/report" "$t/poll" "$token")
+    case $code in
+      200)
+        back=5
+        n=$(jq '.jobs | length' "$t/poll" 2>/dev/null || echo 0)
+        for ((i = 0; i < n; i++)); do
+          jq ".jobs[$i]" "$t/poll" >"$t/job"
+          agent_job "$t/job" "$t/reply" || jq -n '{ok: false, detail: "the job failed"}' >"$t/reply"
+          jq --arg id "$(jq -r .id "$t/job")" '. + {id: $id}' "$t/reply" >"$t/reply.id"
+          CPOST_TIMEOUT=20 cpost /api/machine/reply "$t/reply.id" "$t/r" "$token" >/dev/null
+          rm -f "$t/job".*
+        done ;;
+      401)
+        say "this machine was unlinked from your account; stopping"
+        rm -f -- "$LINK_FILE" "$LINK_FILE.url"
+        exit 0 ;;
+      *)
+        sleep "$back"; ((back < 60)) && back=$((back * 2)) ;;
+    esac
+  done
+}
+
 fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
   local t=$1
   if ((t >= 3600)); then printf '%dh %02dm' $((t / 3600)) $((t % 3600 / 60))
@@ -728,6 +936,9 @@ main() {
     verify) cmd_verify "$@" ;;
     fetch) cmd_fetch "$@" ;;
     request) cmd_request "$@" ;;
+    link) cmd_link "$@" ;;
+    unlink) cmd_unlink "$@" ;;
+    agent) cmd_agent "$@" ;;
     help | -h | --help) usage ;;
     *) usage >&2; exit 2 ;;
   esac
