@@ -643,7 +643,12 @@ cmd_status() {
   printf '  credential    %s/auth-header\n' "$STATE"
   printf '  image         %s\n' "$(<"$STATE/image")"
   printf '  console log   volent logs -f\n'
-  printf '  stop          volent down   (or right-click the bar icon)\n\n'
+  printf '  stop          volent down   (or right-click the bar icon)\n'
+  if linked; then
+    printf '  account       linked: %s\n\n' "$(cat "${LINK_FILE}.url" 2>/dev/null || echo "$CONTROL_URL")"
+  else
+    printf '  account       not linked: volent link   (see and control it from any browser, free)\n\n'
+  fi
   [[ -n ${h:-} ]] && say "raw health: $h"
   return 0
 }
