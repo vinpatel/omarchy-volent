@@ -4,7 +4,7 @@
   "name": "VOLENT",
   "version": "0.1.1",
   "author": "Vin Patel",
-  "description": "A safe place to run AI agents on your own computer, free. Agents work inside a locked box: they can't touch your files or send anything to a site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a record you can check, and work picks up where it stopped after a crash. One click in the bar sets it up; right-click stops it.",
+  "description": "Let AI agents do real work on your computer without putting your files or accounts at risk. Free. They work inside a locked box and can't send anything to a site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a record you can check, and work picks up where it stopped after a crash. One click in the bar sets it up; right-click stops it.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
