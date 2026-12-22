@@ -9,7 +9,8 @@
 #   volent verify [--image PATH]   verify only; boot nothing
 #   volent request                 ask VOLENT for the image
 #
-# No sudo, no system changes. Everything this writes lives under
+# Runs as you. The one system change it can make is adding QEMU and UEFI
+# firmware, and only after asking. Everything else this writes lives under
 # ~/.local/state/volent; images are read from ~/.local/share/volent/images.
 
 set -euo pipefail
@@ -425,20 +426,48 @@ resolve_image() { # resolve_image <arg-or-empty> -> sets MAN, or runs the sign-u
 # --- host checks ---------------------------------------------------------------
 
 OVMF_CODE=""; OVMF_VARS=""
+find_ovmf() {
+  local t
+  for t in /usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF; do
+    if [[ -f $t/OVMF_CODE.4m.fd && -f $t/OVMF_VARS.4m.fd ]]; then
+      OVMF_CODE=$t/OVMF_CODE.4m.fd; OVMF_VARS=$t/OVMF_VARS.4m.fd; return 0
+    fi
+  done
+  return 1
+}
+
+# A fresh Omarchy has no QEMU or UEFI firmware. In a terminal, offer to add the
+# two Arch packages with Omarchy's own package helper, which asks for your
+# password itself; otherwise say what to install and stop.
+offer_packages() { # offer_packages <pkg>...
+  local ans
+  if [[ -t 0 && -t 1 ]] && command -v omarchy-pkg-add >/dev/null 2>&1; then
+    printf '\n  VOLENT runs the volary under QEMU with UEFI firmware. This machine is missing\n'
+    printf '  the Arch packages: %s\n\n' "$*"
+    read -r -p "Install them now with Omarchy's package helper (asks for your password)? [Y/n] " ans
+    if [[ ! $ans =~ ^[Nn] ]]; then
+      omarchy-pkg-add "$@" || die "the package install did not finish. Install $* yourself, then run this again."
+      hash -r
+      return 0
+    fi
+  fi
+  die "missing the Arch packages $*. Install them, then run this again."
+}
+
 check_host() {
-  local t missing=()
+  local t missing=() pkgs=()
+  for t in qemu-system-x86_64 qemu-img; do
+    command -v "$t" >/dev/null 2>&1 || { pkgs+=(qemu-base); break; }
+  done
+  find_ovmf || pkgs+=(edk2-ovmf)
+  ((${#pkgs[@]} == 0)) || offer_packages "${pkgs[@]}"
   for t in qemu-system-x86_64 qemu-img openssl sha256sum curl base64; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
   ((${#missing[@]} == 0)) || die "missing: ${missing[*]}. Install the Arch packages qemu-base and edk2-ovmf, then run this again."
   [[ -r /dev/kvm && -w /dev/kvm ]] \
     || die "/dev/kvm is not usable by $(id -un). VOLENT needs hardware virtualization (KVM): enable VT-x/AMD-V in firmware, and check the kvm group."
-  for t in /usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF; do
-    if [[ -f $t/OVMF_CODE.4m.fd && -f $t/OVMF_VARS.4m.fd ]]; then
-      OVMF_CODE=$t/OVMF_CODE.4m.fd; OVMF_VARS=$t/OVMF_VARS.4m.fd; break
-    fi
-  done
-  [[ -n $OVMF_CODE ]] || die "no UEFI firmware found. Install the Arch package edk2-ovmf, then run this again."
+  find_ovmf || die "no UEFI firmware found. Install the Arch package edk2-ovmf, then run this again."
 }
 
 # After `omarchy plugin add` the CLI lives inside the plugin folder. In a terminal,
@@ -488,8 +517,8 @@ cmd_up() {
     return 0
   fi
 
+  check_host   # before offering a 130 MB download this machine could not boot
   resolve_image "$image_arg"
-  check_host
   verify_image "$MAN"
   dev_keys_notice
 

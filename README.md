@@ -11,17 +11,21 @@ read-only dm-verity root, A/B signed updates, and Secure Boot + TPM attestation.
 a runtime runs the agents you declare in YAML.
 
 This repo is the `volent` CLI. It verifies a signed volary image and boots it on your
-machine under KVM, as your user, with no sudo.
+machine under KVM, as your user.
 
 ## Try it
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
-volent up       # first run: offers the public preview; verifies the signed image, boots it, waits until healthy
-volent status   # where it is running and what it reports
 ```
 
-Or skip the terminal: click the VOLENT icon in the bar.
+Then click the VOLENT icon in the bar. The first time, it:
+
+1. offers to install QEMU and UEFI firmware if this machine lacks them (a fresh Omarchy does);
+2. offers to add the `volent` command to `~/.local/bin`;
+3. offers the public preview image, verifies its signature, boots it, and waits until it is healthy.
+
+After that, `volent status` shows where it runs and what it reports, and `volent down` stops it.
 
 ## What happens when an agent misbehaves
 
@@ -133,8 +137,9 @@ A VOLENT icon appears in the bar:
 The first time it runs in a terminal, `volent` offers to add itself to `~/.local/bin` so
 you can type `volent` anywhere. Say no and the bar icon still works.
 
-It needs KVM and QEMU. If they are missing, `volent up` says so and prints the fix
-(on Omarchy, install the Arch packages `qemu-base` and `edk2-ovmf`). It also uses `openssl`,
+It needs KVM and QEMU. If QEMU or its UEFI firmware is missing, `volent up` offers to add the
+Arch packages `qemu-base` and `edk2-ovmf` with Omarchy's own package helper, which asks for your
+password. Say no, or run it outside a terminal, and it prints what to install instead. It also uses `openssl`,
 `curl` and coreutils, which Omarchy already has. Everything it writes lives under
 `~/.local/state/volent`.
 
