@@ -2,6 +2,8 @@
 
 **An operating system for AI agents: run thousands of them in one sealed VM, where every outbound call passes one gate and every run ends with a signed record.**
 
+Free on your own machine. Click the VOLENT icon in the Omarchy bar once: it sets everything up, verifies the signed image and boots it in seconds.
+
 <!-- TODO: docs/demo.gif — terminal recording: volent up -> healthy -> status -> down (about 20 s) -->
 <!-- ![volent up, status and down in a terminal](docs/demo.gif) -->
 
