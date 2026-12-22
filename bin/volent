@@ -810,11 +810,17 @@ start_agent() {
 [Unit]
 Description=VOLENT: connects this machine to your account (outbound only)
 After=network-online.target
+# Removed with the plugin: then this unit does nothing (volent unlink deletes it).
+ConditionPathExists=$self
+# Never a restart loop: give up after 5 failures in 10 minutes.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 ExecStart="$self" agent
 $( [[ -n ${XDG_STATE_HOME:-} ]] && printf 'Environment="XDG_STATE_HOME=%s"\n' "$XDG_STATE_HOME" )
-Restart=always
+# Restarts only after a crash; it exits 0 once the machine is unlinked.
+Restart=on-failure
 RestartSec=15
 # The volary it starts must outlive an agent restart.
 KillMode=process
@@ -826,6 +832,13 @@ EOF
       && systemctl --user restart "$AGENT_UNIT" && { say "connected (runs after every login: $AGENT_UNIT)"; return 0; }
   fi
   setsid -f "$self" agent >/dev/null 2>&1 </dev/null && say "connected (until you log out; run volent link again after)"
+}
+
+# Off for future logins, without stopping the running agent (it is exiting).
+disable_agent_unit() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  systemctl --user disable "$AGENT_UNIT" >/dev/null 2>&1 || true
+  rm -f -- "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$AGENT_UNIT"
 }
 
 stop_agent() {
@@ -889,7 +902,11 @@ agent_job() { # agent_job <job-json-file> <reply-file>
 
 cmd_agent() {
   need_jq
-  linked || die "not linked; run volent link"
+  if ! linked; then
+    say "not linked; nothing to do (run volent link to connect this machine)"
+    disable_agent_unit
+    exit 0
+  fi
   [[ -s ${LINK_FILE}.url ]] && CONTROL_URL=$(<"${LINK_FILE}.url")
   control_url_ok || die "bad control URL in ${LINK_FILE}.url"
   local token t code n i back=5
@@ -912,6 +929,7 @@ cmd_agent() {
       401)
         say "this machine was unlinked from your account; stopping"
         rm -f -- "$LINK_FILE" "$LINK_FILE.url"
+        disable_agent_unit
         exit 0 ;;
       *)
         sleep "$back"; ((back < 60)) && back=$((back * 2)) ;;

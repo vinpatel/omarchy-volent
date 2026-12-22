@@ -153,6 +153,7 @@ Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 
 ## Remove
 
 ```sh
+volent unlink        # only if you linked it to your account: stops the background connection
 volent down
 omarchy plugin remove dev.volent.omarchy
 rm -f ~/.local/bin/volent
