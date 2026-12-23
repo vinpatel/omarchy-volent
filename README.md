@@ -1,33 +1,34 @@
-# Volent
+# VOLENT
 
-**An operating system for AI agents: run thousands of them in one sealed VM, where every outbound call passes one gate and every run ends with a signed record.**
+VOLENT runs AI agents in a sealed VM where nothing leaves except to sites you allowed, risky steps wait for a person's OK, and every run ends with a signed record you can verify. Free on your own machine, no sign-up; hosted for teams from $29/month.
 
-Free on your own machine. Click the VOLENT icon in the Omarchy bar once: it sets everything up, verifies the signed image and boots it in seconds.
+This repo is the Omarchy plugin: a VOLENT icon in the bar that sets up, verifies and starts a volary (one VOLENT VM) on your machine under KVM, as your user.
 
 <!-- TODO: docs/demo.gif — terminal recording: volent up -> healthy -> status -> down (about 20 s) -->
 <!-- ![volent up, status and down in a terminal](docs/demo.gif) -->
 
-Instead of containers on a cluster, Volent gives agents a whole OS. A **volary** is one
-Volent VM: hardened Linux with its own PID 1, no shell, no SSH, no package manager, a
-read-only dm-verity root, A/B signed updates, and Secure Boot + TPM attestation. Inside,
-a runtime runs the agents you declare in YAML.
+## What you get
 
-This repo is the `volent` CLI. It verifies a signed volary image and boots it on your
-machine under KVM, as your user.
+- **A sealed VM on this machine.** Agents work inside it, and the only way out is a gate that refuses every site you haven't allowed.
+- **A person's OK before risky steps.** Actions you mark as risky, such as payments, wait until someone approves them.
+- **A signed record of every run.** Each run ends with a record anyone can verify offline. The image itself is signature-checked before every start.
 
-## Try it
+## Quick start
 
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
 ```
 
-Then click the VOLENT icon in the bar. That is all: the first time, it
+Then click the VOLENT icon in the bar. The first click:
 
-1. adds QEMU and UEFI firmware if this machine lacks them (a fresh Omarchy does; Omarchy asks for your password);
+1. adds QEMU and UEFI firmware if this machine lacks them (Omarchy asks for your password once);
 2. adds the `volent` command to `~/.local/bin`;
-3. downloads the public preview image, verifies its signature, boots it, and waits until it is healthy.
+3. downloads the public preview image, checks its signature and hash, starts it, and waits until it is healthy.
 
-After that, `volent status` shows where it runs and what it reports, and `volent down` stops it.
+Right-click stops it; middle-click follows its console log. From a terminal: `volent up`, `volent status`, `volent down`.
+
+Learn more at [volent.dev](https://volent.dev). Proof: every run is signed; see [volent.dev](https://volent.dev/benchmarks/).
+Hosted for teams: [volent.dev/pricing](https://volent.dev/pricing/). On a Mac or another Linux, use [volent-cli](https://github.com/vinpatel/volent-cli).
 
 ## What happens when an agent misbehaves
 
