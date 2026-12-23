@@ -4,7 +4,7 @@
   "name": "VOLENT",
   "version": "0.2.0",
   "author": "Vin Patel",
-  "description": "Let AI agents do real work on your computer without putting your files or accounts at risk. Free. They work inside a locked box and can't send anything to a site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a record you can check, and work picks up where it stopped after a crash. One click in the bar sets it up; right-click stops it.",
+  "description": "Let AI agents do real work without putting your files or accounts at risk. They work inside a sealed box and can't reach any site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a signed record you can check, and work picks up where it stopped after a crash.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
