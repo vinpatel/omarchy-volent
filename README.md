@@ -2,6 +2,8 @@
 
 VOLENT runs AI agents in a sealed VM where nothing leaves except to sites you allowed, risky steps wait for a person's OK, and every run ends with a signed record you can verify. Free on your own machine, no sign-up; hosted for teams from $29/month.
 
+![VOLENT terminal preview](preview.png)
+
 This repo is the Omarchy plugin: a VOLENT icon in the bar that sets up, verifies and starts a volary (one VOLENT VM) on your machine under KVM, as your user.
 
 <!-- TODO: docs/demo.gif — terminal recording: volent up -> healthy -> status -> down (about 20 s) -->
