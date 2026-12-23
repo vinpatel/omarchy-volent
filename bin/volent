@@ -1,19 +1,18 @@
 #!/bin/bash
-# volent -- run a local VOLENT node on this machine, as you, under QEMU/KVM.
+# volent -- AI agents in a sealed VOLENT workspace, run for you at app.volent.dev.
 #
-#   volent up [--image PATH|DIR]   verify the signed image, boot it, wait for health
-#   volent fetch [--yes]           download the public preview image (development keys)
-#   volent status [--short]        is it running, where, and what does it say
-#   volent logs [-f] [-n N]        the node's serial console
-#   volent down                    stop it and throw its scratch disk away
-#   volent verify [--image PATH]   verify only; boot nothing
-#   volent request                 ask VOLENT for the image
-#   volent link                    see and control this volary from your free account
-#   volent unlink                  stop connecting this machine to your account
+#   volent login                   sign in (free): a code to approve in your browser
+#   volent status [--json]         your account and your volaries
+#   volent use NAME                pick the volary the other commands use
+#   volent approvals [--all]       what is waiting for your OK
+#   volent logs [AGENT] [-n N]     an agent's recent steps
+#   volent open [approvals]        open VOLENT in your browser
+#   volent menu                    the bar menu
+#   volent logout                  sign out on this computer
+#   volent help --local            run a volary on this computer instead (no account)
 #
-# Runs as you. The one system change it makes is adding QEMU and UEFI
-# firmware when they are missing, with your password. Everything else this writes lives under
-# ~/.local/state/volent; images are read from ~/.local/share/volent/images.
+# Signing in keeps a revocable token in ~/.config/volent (mode 600). Nothing is
+# installed and nothing runs in the background.
 
 set -euo pipefail
 
@@ -24,11 +23,7 @@ VOLENT_PUBKEY_SPKI_B64='MCowBQYDK2VwAyEA6q2sxOHtS3Bz3PLCVn33qKHiIWJ3D72Xv4P8WZen
 
 IMAGES_DIR="${VOLENT_IMAGES_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/volent/images}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/volent/node"
-SIGNUP_URL="https://app.volent.dev/signup"
-# Where the public preview is published. The files there are NOT trusted: the
-# signed manifest is checked against the key above, and the disk against the
-# manifest, before anything is kept. PREVIEW names the image to fetch.
-PREVIEW_URL="${VOLENT_PREVIEW_URL:-https://github.com/vinpatel/omarchy-volent/releases/download/preview}"
+# The largest disk accepted from a download.
 PREVIEW_MAX_BYTES=$((2 * 1024 * 1024 * 1024))
 CONTACT_URL="https://volent.dev/pricing/#contact"
 GUEST_API_PORT=8080           # where the node's control API listens inside the guest
@@ -209,54 +204,46 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
 }
 
 no_image() {
-  # In a terminal (the bar icon opens one), `volent up` with no image fetches the
-  # public preview: starting one is the request. Scripts get the message below
+  # In a terminal (the bar opens one), `volent up` with no image gets the current
+  # one from VOLENT: starting one is the request. Scripts get the message below
   # instead, so nothing downloads unseen. VOLENT_NO_FETCH=1 turns this off.
   if [[ -t 0 && -t 1 && -z ${VOLENT_NO_FETCH:-} ]]; then
-    say "no image here yet; fetching the public preview (about 130 MB, verified before use)..."
+    say "no image here yet; getting the current one from VOLENT (verified before use)..."
     cmd_fetch --yes && return 0
     exit 1
   fi
-  cat <<EOF
+  cat <<MSG
 
-No VOLENT image on this machine yet ($IMAGES_DIR is empty). Two ways to get one:
+No VOLENT image on this machine yet ($IMAGES_DIR is empty).
 
-  1. The public preview, signed with DEVELOPMENT keys, to try it locally:
-       volent fetch
-  2. A production image, after sign-up and a short call:
-       $SIGNUP_URL
+  Get the current one (no account needed; verified before it is kept):
+    volent fetch
+  Or skip all of this and use a hosted volary (free to start):
+    volent login
 
-EOF
+MSG
   exit 1
 }
 
-# --- the public preview ----------------------------------------------------------
+# --- getting the image from VOLENT ---------------------------------------------------
 
-# dl <url> <out> <max-bytes> [progress]. HTTPS only, redirects included.
-dl() {
-  local show=(-sS)
-  [[ ${4:-} == progress && -t 2 ]] && show=(--progress-bar)
-  curl "${show[@]}" --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 15 --retry 2 --max-filesize "$3" -o "$2" -- "$1"
+image_label() {
+  printf '\n  IMAGE: %s %s   (channel=%s, sb_key_provenance=%s)\n' "$IMG_PRODUCT" "$IMG_VERSION" "$IMG_CHANNEL" "$IMG_PROV"
+  if [[ $IMG_PROV == dev-only* || $IMG_CHANNEL != release ]]; then
+    printf '  Signed with DEVELOPMENT keys. Those keys are disclosed and protect nothing.\n'
+    printf '  Use it to try VOLENT on this machine, not as a production trust anchor.\n'
+  fi
+  printf '\n'
 }
 
-preview_label() {
-  cat <<EOF
-
-  PUBLIC PREVIEW: $IMG_PRODUCT $IMG_VERSION   (channel=$IMG_CHANNEL, sb_key_provenance=$IMG_PROV)
-  Signed with DEVELOPMENT keys. Those keys are disclosed and protect nothing.
-  Use it to try VOLENT on this machine, not as a production trust anchor.
-
-EOF
-}
-
-# Download the public preview into $IMAGES_DIR/preview. Nothing fetched is
-# trusted: the pointer only chooses which signed manifest to ask for; the
-# manifest must verify against the pinned key; the disk must hash to what the
-# manifest says. An older signed preview than one already seen here is refused,
-# so a stale mirror cannot roll this machine back to an image with known bugs.
+# Download the current image from VOLENT into $IMAGES_DIR/volent. VOLENT only
+# says where to find it: nothing fetched is trusted. The manifest must verify
+# against the pinned key; the disk must hash to what the manifest says. An
+# older signed image than one already seen here is refused, so a stale answer
+# cannot roll this machine back. No account is needed; when you are signed in,
+# the request carries your sign-in.
 cmd_fetch() {
-  local yes=0 base raw_name qcow want have newest dest ans t
+  local yes=0 raw_name base qcow want have newest dest ans t code file size url proto
   while (($#)); do
     case $1 in
       --yes | -y) yes=1; shift ;;
@@ -266,81 +253,100 @@ cmd_fetch() {
   for t in curl openssl sha256sum base64; do
     command -v "$t" >/dev/null 2>&1 || die "missing: $t"
   done
+  need_jq; hosted_control; work
+  load_token || TOKEN=""
+  say "asking VOLENT for the current image..."
+  code=$(api GET /api/images/stable)
+  if [[ $code == 401 && -n $TOKEN ]]; then
+    forget_sign_in; TOKEN=""          # an old sign-in; images need none
+    code=$(api GET /api/images/stable)
+  fi
+  case $code in
+    200) ;;
+    403) die "image downloads are not available for this account. A hosted volary needs no download: volent login" ;;
+    404) die "the image is not available from VOLENT right now. Try again later, or use a hosted volary: volent login" ;;
+    000) die "could not reach VOLENT ($CONTROL_URL). Check your connection and try again." ;;
+    *) api_fail "$code" ;;
+  esac
   mkdir -p -- "$IMAGES_DIR"
   INCOMING=$(mktemp -d "$IMAGES_DIR/.incoming.XXXXXX")
+  jq -j '.manifest // empty' "$WORK/api" | head -c 65536 >"$INCOMING/volent.manifest" || true
+  jq -j '.signature // empty' "$WORK/api" | head -c 4096 >"$INCOMING/volent.manifest.sig" || true
+  [[ -s $INCOMING/volent.manifest ]] || refuse "VOLENT's answer carries no image manifest."
+  cp -- "$WORK/api" "$WORK/image.json"
 
-  say "asking $PREVIEW_URL for the current preview..."
-  if ! dl "$PREVIEW_URL/PREVIEW" "$INCOMING/PREVIEW" 1024 2>/dev/null; then
-    rm -rf -- "$INCOMING"; INCOMING=""
-    cat >&2 <<EOF
-
-The public preview image is not available for download right now
-($PREVIEW_URL).
-
-To get the image, sign up and the team will send it:
-  $SIGNUP_URL
-
-Already have an image? Put it in $IMAGES_DIR, or run:
-  volent up --image /path/to/image-folder
-
-EOF
-    open_url "$SIGNUP_URL"
-    exit 1
-  fi
-  base=$(head -n 1 "$INCOMING/PREVIEW" | tr -d '[:space:]')
-  [[ $base =~ ^[A-Za-z0-9._-]{1,128}$ ]] || refuse "the preview pointer at $PREVIEW_URL/PREVIEW names no usable image."
-  dl "$PREVIEW_URL/$base.manifest" "$INCOMING/$base.manifest" 65536 \
-    && dl "$PREVIEW_URL/$base.manifest.sig" "$INCOMING/$base.manifest.sig" 4096 \
-    || die "could not download the manifest for $base"
-
-  verify_manifest "$INCOMING/$base.manifest"
+  verify_manifest "$INCOMING/volent.manifest"
   manifest_fields
   [[ $IMG_CHANNEL == dev || $IMG_CHANNEL == release ]] \
     || refuse "the signed manifest has an unknown channel '$IMG_CHANNEL'."
   [[ -n $IMG_VERSION && -n $IMG_PROV ]] || refuse "the signed manifest carries no version or key provenance."
-
-  have=""
-  [[ -s $IMAGES_DIR/.preview-version ]] && have=$(<"$IMAGES_DIR/.preview-version")
-  if [[ -n $have && $have != "$IMG_VERSION" && -z ${VOLENT_ALLOW_OLDER:-} ]]; then
-    newest=$(printf '%s\n%s\n' "$have" "$IMG_VERSION" | sort -V | tail -n 1)
-    [[ $newest == "$IMG_VERSION" ]] \
-      || refuse "the preview offered is $IMG_VERSION, older than $have, which this machine already had." \
-                "An older signed image can carry bugs that are since fixed, so it is not taken." \
-                "To go back on purpose: VOLENT_ALLOW_OLDER=1 volent fetch"
-  fi
-  if [[ -f $IMAGES_DIR/preview/$base.manifest ]] && cmp -s -- "$IMAGES_DIR/preview/$base.manifest" "$WORK/manifest"; then
-    say "already have the current preview ($IMG_VERSION) in $IMAGES_DIR/preview"
-    return 0
-  fi
-
   raw_name=$(field raw_name)
-  [[ $raw_name =~ ^[A-Za-z0-9._-]+\.raw$ ]] || refuse "the signed manifest names no usable raw image."
-  qcow="${raw_name%.raw}.qcow2"
+  [[ $raw_name =~ ^[A-Za-z0-9._-]{1,128}\.raw$ ]] || refuse "the signed manifest names no usable raw image."
+  base=${raw_name%.raw}
+  qcow="$base.qcow2"
   want=$(field qcow2_sha256)
   [[ $want =~ ^[0-9a-f]{64}$ ]] || refuse "the signed manifest carries no sha256 for the qcow2 image."
 
-  preview_label
+  have=""
+  for t in "$IMAGES_DIR/.image-version" "$IMAGES_DIR/.preview-version"; do
+    if [[ -s $t ]]; then
+      have=$(printf '%s\n%s\n' "$have" "$(head -n 1 -- "$t")" | sed '/^$/d' | sort -V | tail -n 1)
+    fi
+  done
+  if [[ -n $have && $have != "$IMG_VERSION" && -z ${VOLENT_ALLOW_OLDER:-} ]]; then
+    newest=$(printf '%s\n%s\n' "$have" "$IMG_VERSION" | sort -V | tail -n 1)
+    [[ $newest == "$IMG_VERSION" ]] \
+      || refuse "the image offered is $IMG_VERSION, older than $have, which this machine already had." \
+                "An older signed image can carry bugs that are since fixed, so it is not taken." \
+                "To go back on purpose: VOLENT_ALLOW_OLDER=1 volent fetch"
+  fi
+  if [[ -f $IMAGES_DIR/volent/$base.manifest ]] && cmp -s -- "$IMAGES_DIR/volent/$base.manifest" "$WORK/manifest" \
+     && [[ -f $IMAGES_DIR/volent/$qcow ]]; then
+    say "already have the current image ($IMG_VERSION) in $IMAGES_DIR/volent"
+    return 0
+  fi
+
+  # Where the disk is: only a file of VOLENT's own image API, named as the
+  # signed manifest names it.
+  file=$(jq -c --arg n "$qcow" '[.files[]? | select(.name == $n)][0] // empty' "$WORK/image.json")
+  [[ -n $file ]] || refuse "VOLENT's answer does not offer $qcow."
+  url=$(jq -r '.url // empty' <<<"$file")
+  size=$(jq -r '.size // 0' <<<"$file")
+  [[ $url == "$CONTROL_URL/api/images/stable/files/$qcow" ]] || refuse "VOLENT's answer points somewhere unexpected for $qcow."
+  [[ $size =~ ^[0-9]+$ ]] && ((size > 0 && size <= PREVIEW_MAX_BYTES)) || size=$PREVIEW_MAX_BYTES
+
+  image_label
   if ((!yes)); then
     [[ -t 0 ]] || die "not a terminal; to download without asking: volent fetch --yes"
-    read -r -p "Download $qcow from $PREVIEW_URL? [y/N] " ans
+    read -r -p "Download $qcow (about $((size / 1048576)) MB)? [y/N] " ans
     [[ $ans == [yY]* ]] || { say "nothing downloaded"; return 1; }
   fi
-  dl "$PREVIEW_URL/$qcow" "$INCOMING/$qcow" "$PREVIEW_MAX_BYTES" progress \
-    || die "the download of $qcow failed"
+  # The redirect to the file store gets no sign-in (no --location-trusted);
+  # redirects are HTTPS only.
+  proto='=https'
+  [[ $CONTROL_URL == http://* ]] && proto='=http,https'
+  local show=(-sS)
+  [[ -t 2 ]] && show=(--progress-bar)
+  curl "${show[@]}" --fail --location --proto "$proto" --proto-redir '=https' --max-redirs 3 \
+    --connect-timeout 15 --retry 2 --max-filesize "$size" -A "$(user_agent)" \
+    --config - -o "$INCOMING/$qcow" -- "$url" \
+    <<<"${TOKEN:+header = \"authorization: Bearer $TOKEN\"}" \
+    || die "the download of $qcow failed; nothing was kept. Try again: volent fetch"
 
+  mv -- "$INCOMING/volent.manifest" "$INCOMING/$base.manifest"
+  mv -- "$INCOMING/volent.manifest.sig" "$INCOMING/$base.manifest.sig"
   # The same check `volent up` makes: signature again, then the disk's hash.
   verify_image "$INCOMING/$base.manifest"
 
-  # Keep it: the previous preview is replaced only once the new one verified.
-  rm -f -- "$INCOMING/PREVIEW"
+  # Keep it: the previous image is replaced only once the new one verified.
   chmod 755 -- "$INCOMING"
-  dest="$IMAGES_DIR/preview"
+  dest="$IMAGES_DIR/volent"
   rm -rf -- "$dest.old"
   [[ -e $dest ]] && mv -- "$dest" "$dest.old"
   mv -- "$INCOMING" "$dest"
   INCOMING=""
-  rm -rf -- "$dest.old"
-  printf '%s\n' "$IMG_VERSION" >"$IMAGES_DIR/.preview-version"
+  rm -rf -- "$dest.old" "$IMAGES_DIR/preview"   # the old public preview, if any
+  printf '%s\n' "$IMG_VERSION" >"$IMAGES_DIR/.image-version"
   say "kept in $dest -- boot it with: volent up"
 }
 
@@ -594,27 +600,26 @@ VOLENT is up -- healthy after $(( $(date +%s) - t0 ))s.
   control API   http://127.0.0.1:$port   (loopback only)
   credential    $STATE/auth-header
   try           curl -H @$STATE/auth-header http://127.0.0.1:$port/v1/system/health
-  console log   volent logs
+  console log   volent logs --local
   stop          volent down
 
 EOF
   LAUNCHING=0
   notify "Node is up on 127.0.0.1:$port"
-  # First run in a terminal: offer the free account link (see and control it
-  # from any browser). Skipped when linked, without a terminal, or VOLENT_NO_ACCOUNT=1.
-  if [[ -t 0 && -t 1 && -z ${VOLENT_NO_ACCOUNT:-} ]] && ! linked && command -v jq >/dev/null 2>&1; then
-    (cmd_link) || true
-  fi
+  # Linking is optional: one line, no question.
+  linked || printf '  Link it to your account to see it in VOLENT from any browser: volent link\n\n'
+  linked && command -v jq >/dev/null 2>&1 && { start_agent || true; }
 }
 
-cmd_status() {
+cmd_status_local() {
   local short=0 pid port code
   [[ ${1:-} == --short ]] && short=1
+  [[ ${1:-} == --local ]] && shift
   ((short)) || offer_command
   if ! pid=$(node_pid); then
     if ((short)); then echo down; else
       say "not running"
-      say "start one with: volent up   (or left-click the VOLENT icon in the bar)"
+      say "start one with: volent up"
     fi
     return 3
   fi
@@ -642,8 +647,8 @@ cmd_status() {
   printf '  control API   http://127.0.0.1:%s   (loopback only)\n' "$port"
   printf '  credential    %s/auth-header\n' "$STATE"
   printf '  image         %s\n' "$(<"$STATE/image")"
-  printf '  console log   volent logs -f\n'
-  printf '  stop          volent down   (or right-click the bar icon)\n'
+  printf '  console log   volent logs --local -f\n'
+  printf '  stop          volent down\n'
   if linked; then
     printf '  account       linked: %s\n\n' "$(cat "${LINK_FILE}.url" 2>/dev/null || echo "$CONTROL_URL")"
   else
@@ -653,7 +658,7 @@ cmd_status() {
   return 0
 }
 
-cmd_logs() {
+cmd_logs_local() {
   local follow=0 n=50
   while (($#)); do
     case $1 in
@@ -662,7 +667,7 @@ cmd_logs() {
       *) die "logs: unknown option $1" ;;
     esac
   done
-  [[ -f $STATE/serial.log ]] || die "no console log yet; start a node with: volent up"
+  [[ -f $STATE/serial.log ]] || die "no local console log; your hosted volaries: volent logs"
   # The firmware writes terminal control sequences to the console; drop them.
   if ((follow)); then
     tail -n "$n" -F -- "$STATE/serial.log" 2>/dev/null | sed -u 's/\x1b\[[0-9;=?]*[A-Za-z]//g'
@@ -734,11 +739,11 @@ control_url_ok() {
 }
 
 cpost() { # cpost <path> <json-file> <out-file> [token] -> HTTP status
-  local auth=()
-  [[ -n ${4:-} ]] && auth=(-H "authorization: Bearer $4")
+  # The token goes to curl on stdin (a config line), never in its arguments.
   curl -sS -o "$3" -w '%{http_code}' --max-time "${CPOST_TIMEOUT:-40}" --max-filesize 4194304 \
-    --proto '=https,http' -H 'content-type: application/json' "${auth[@]}" \
-    --data-binary @"$2" "$CONTROL_URL$1" 2>/dev/null || echo 000
+    --proto '=https,http' -H 'content-type: application/json' --config - \
+    --data-binary @"$2" "$CONTROL_URL$1" 2>/dev/null \
+    <<<"${4:+header = \"authorization: Bearer $4\"}" || echo 000
 }
 
 linked() { [[ -s $LINK_FILE ]]; }
@@ -754,8 +759,29 @@ cmd_link() {
     return 0
   fi
   local t name code r dev ucode url i
-  t=$(mktemp -d); LINK_TMP=$t; trap 'rm -rf "$LINK_TMP"' EXIT
   name=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo my-machine)
+  # Signed in already (volent login)? Then no second code: link with that sign-in.
+  local want=$CONTROL_URL
+  hosted_control; work
+  if [[ $CONTROL_URL == "$want" ]] && load_token; then
+    jq -n --arg m "$name" '{machine: $m}' >"$WORK/req"
+    code=$(api POST /api/v1/machines/link "$WORK/req")
+    if [[ $code == 200 ]]; then
+      r=$(jq -r '.token // empty' "$WORK/api")
+      [[ $r =~ $RE_TOKEN ]] || die "VOLENT answered without a usable link; try again: volent link"
+      mkdir -p -- "${LINK_FILE%/*}"
+      (umask 077; printf '%s\n' "$r" >"$LINK_FILE.new") && mv -f -- "$LINK_FILE.new" "$LINK_FILE"
+      r=""
+      printf '%s\n' "$CONTROL_URL" >"${LINK_FILE}.url"
+      say "linked as $(jq -r '.host // "this machine"' "$WORK/api" | clean). It shows in VOLENT at $CONTROL_URL"
+      start_agent
+      return 0
+    fi
+    [[ $code == 401 ]] && { forget_sign_in; TOKEN=""; }
+    [[ $code == 404 || $code == 401 ]] || api_fail "$code"
+  fi
+  CONTROL_URL=$want
+  t=$(mktemp -d); LINK_TMP=$t; trap 'rm -rf "$LINK_TMP"; cleanup_work' EXIT
   jq -n --arg m "$name" '{machine: $m}' >"$t/req"
   code=$(cpost /api/link/start "$t/req" "$t/res")
   [[ $code == 200 ]] || die "could not reach $CONTROL_URL to link (HTTP $code). Try again later: volent link"
@@ -798,55 +824,28 @@ cmd_unlink() {
   say "unlinked: this machine no longer connects to your account (remove it there too: delete its volary)"
 }
 
-# The agent runs as a systemd user service, so it is there after every login
-# and app.volent.dev can start the volary too. Without systemd it runs in the
-# background of this session.
+# The agent runs in the background of this login session (legacy local mode
+# only; a hosted sign-in needs no agent). It is started again by `volent up` and
+# `volent link`. Plugin 0.2.0 kept it in a user service; that unit is removed
+# here by deleting its files, so it no longer starts at login.
+OLD_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 start_agent() {
-  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" self
+  local self
   self=$(readlink -f -- "${BASH_SOURCE[0]}")
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    mkdir -p -- "$unit_dir"
-    cat >"$unit_dir/$AGENT_UNIT" <<EOF
-[Unit]
-Description=VOLENT: connects this machine to your account (outbound only)
-After=network-online.target
-# Removed with the plugin: then this unit does nothing (volent unlink deletes it).
-ConditionPathExists=$self
-# Never a restart loop: give up after 5 failures in 10 minutes.
-StartLimitIntervalSec=600
-StartLimitBurst=5
+  remove_old_unit
+  pgrep -f -- "$self agent" >/dev/null 2>&1 && { say "connected"; return 0; }
+  setsid -f "$self" agent >/dev/null 2>&1 </dev/null 9>&- && say "connected (until you log out; volent up or volent link connects it again)"
+}
 
-[Service]
-ExecStart="$self" agent
-$( [[ -n ${XDG_STATE_HOME:-} ]] && printf 'Environment="XDG_STATE_HOME=%s"\n' "$XDG_STATE_HOME" )
-# Restarts only after a crash; it exits 0 once the machine is unlinked.
-Restart=on-failure
-RestartSec=15
-# The volary it starts must outlive an agent restart.
-KillMode=process
-
-[Install]
-WantedBy=default.target
-EOF
-    systemctl --user daemon-reload && systemctl --user enable --now "$AGENT_UNIT" >/dev/null 2>&1 \
-      && systemctl --user restart "$AGENT_UNIT" && { say "connected (runs after every login: $AGENT_UNIT)"; return 0; }
-  fi
-  setsid -f "$self" agent >/dev/null 2>&1 </dev/null && say "connected (until you log out; run volent link again after)"
+remove_old_unit() {
+  rm -f -- "$OLD_UNIT_DIR/$AGENT_UNIT" "$OLD_UNIT_DIR/default.target.wants/$AGENT_UNIT"
 }
 
 # Off for future logins, without stopping the running agent (it is exiting).
-disable_agent_unit() {
-  command -v systemctl >/dev/null 2>&1 || return 0
-  systemctl --user disable "$AGENT_UNIT" >/dev/null 2>&1 || true
-  rm -f -- "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$AGENT_UNIT"
-}
+disable_agent_unit() { remove_old_unit; }
 
 stop_agent() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now "$AGENT_UNIT" >/dev/null 2>&1 || true
-    rm -f -- "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$AGENT_UNIT"
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-  fi
+  remove_old_unit
   pkill -f -- "$(readlink -f -- "${BASH_SOURCE[0]}") agent" 2>/dev/null || true
 }
 
@@ -937,6 +936,426 @@ cmd_agent() {
   done
 }
 
+# --- hosted: your VOLENT account (the default) ---------------------------------------
+#
+# Your volaries run at app.volent.dev; this command only talks to it over HTTPS
+# with the sign-in token `volent login` saved. The same files are used by the
+# volent command for macOS, Windows and other Linux, so one sign-in serves both.
+# The token is never put in a program's arguments and never printed.
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/volent"
+RE_TOKEN='^[A-Za-z0-9._~+/=-]{20,256}$'
+RE_VOLARY='^[a-z0-9][a-z0-9-]{0,62}$'
+RE_AGENT='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+TOKEN=""
+
+plugin_version() { jq -r '.version // "dev"' "$SELF_DIR/../manifest.json" 2>/dev/null || echo dev; }
+user_agent() { printf 'volent-omarchy/%s (linux; %s)' "$(plugin_version)" "$(uname -m)"; }
+
+# Which Control: VOLENT_CONTROL_URL, else the one signed in to, else app.volent.dev.
+hosted_control() {
+  if [[ -n ${VOLENT_CONTROL_URL:-} ]]; then CONTROL_URL=$VOLENT_CONTROL_URL
+  elif [[ -s $CONF/control ]]; then CONTROL_URL=$(head -n 1 -- "$CONF/control")
+  else CONTROL_URL=https://app.volent.dev; fi
+  control_url_ok || die "the VOLENT address must be https:// (http://localhost only for development): $CONTROL_URL"
+}
+
+# Sets TOKEN when signed in to THIS Control. A token is only ever sent to the
+# Control that issued it.
+load_token() {
+  TOKEN=""
+  [[ -s $CONF/token && -s $CONF/control ]] || return 1
+  [[ $(head -n 1 -- "$CONF/control") == "$CONTROL_URL" ]] || return 1
+  chmod 600 -- "$CONF/token" 2>/dev/null || true
+  TOKEN=$(head -n 1 -- "$CONF/token")
+  [[ $TOKEN =~ $RE_TOKEN ]] || { TOKEN=""; return 1; }
+}
+
+conf_write() { # conf_write <file> <one line>
+  (
+    umask 077
+    mkdir -p -- "$CONF" && chmod 700 -- "$CONF"
+    printf '%s\n' "$2" >"$CONF/$1.new" && mv -f -- "$CONF/$1.new" "$CONF/$1"
+  )
+}
+
+forget_sign_in() { rm -f -- "$CONF/token" "$CONF/account" "$CONF/volary" "$CONF/control"; }
+
+# api <METHOD> <path> [json-body-file] -> the HTTP status (000: no answer);
+# the body is in $WORK/api, at most 4 MiB. HTTPS only, no redirects followed.
+api() {
+  local proto='=https' data=() code
+  [[ $CONTROL_URL == http://* ]] && proto='=http'
+  [[ -n ${3:-} ]] && data=(-H 'content-type: application/json' --data-binary @"$3")
+  rm -f -- "$WORK/api"
+  code=$(curl -sS -o "$WORK/api" -w '%{http_code}' --max-time "${API_TIMEOUT:-20}" --max-filesize 4194304 \
+    --proto "$proto" -X "$1" -A "$(user_agent)" -H 'accept: application/json' "${data[@]}" --config - "$CONTROL_URL$2" 2>/dev/null \
+    <<<"${TOKEN:+header = \"authorization: Bearer $TOKEN\"}") || true
+  [[ -f $WORK/api ]] || : >"$WORK/api"
+  code=${code:0:3}
+  printf '%s\n' "${code:-000}"
+}
+
+clean() { tr -d '\000-\010\013-\037\177'; } # no terminal control characters from the network
+
+api_fail() { # api_fail <status>: Control's own words, then exit
+  local msg
+  msg=$(jq -r '.error // empty' "$WORK/api" 2>/dev/null | head -c 300 | clean) || msg=""
+  case $1 in
+    000) die "could not reach $CONTROL_URL. Check your connection and try again." ;;
+    401) forget_sign_in; die "you are signed out (the sign-in expired or was revoked). Sign in again: volent login" ;;
+    429) die "too many requests just now; wait a minute and try again." ;;
+    *) die "${msg:-$CONTROL_URL answered HTTP $1}" ;;
+  esac
+}
+
+need_signed_in() {
+  need_jq; hosted_control; work
+  load_token || die "not signed in. Sign in (free): volent login"
+}
+
+cmd_login() {
+  need_jq; hosted_control; work
+  local code name dev ucode url interval expires deadline tok
+  if load_token; then
+    code=$(api GET /api/v1/me)
+    if [[ $code == 200 ]]; then
+      say "already signed in as $(jq -r '.email // "?"' "$WORK/api" | clean) ($(jq -r '.org.name // "?"' "$WORK/api" | clean)). To switch: volent logout"
+      return 0
+    fi
+    [[ $code == 401 ]] && forget_sign_in
+  fi
+  TOKEN=""
+  name=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo my-computer)
+  jq -n --arg c "volent-omarchy $(plugin_version)" --arg m "$name" '{client: $c, machine: $m}' >"$WORK/req"
+  code=$(api POST /api/login/start "$WORK/req")
+  case $code in
+    200) ;;
+    404) die "signing in from here is not open yet at $CONTROL_URL. Try again later." ;;
+    *) api_fail "$code" ;;
+  esac
+  dev=$(jq -r '.device_code // empty' "$WORK/api")
+  ucode=$(jq -r '.user_code // empty' "$WORK/api")
+  url=$(jq -r '.verify_url // empty' "$WORK/api")
+  interval=$(jq -r '.interval // 3' "$WORK/api"); [[ $interval =~ ^[0-9]{1,2}$ ]] && ((interval >= 1)) || interval=3
+  expires=$(jq -r '.expires_in // 900' "$WORK/api"); [[ $expires =~ ^[0-9]{1,4}$ ]] && ((expires <= 1800)) || expires=900
+  [[ -n $dev && $ucode =~ ^[A-Z0-9]{4}-[A-Z0-9]{4}$ && $url == "$CONTROL_URL/device/$ucode" ]] \
+    || die "unexpected answer from $CONTROL_URL; try again later."
+  cat <<MSG
+
+  Sign in to VOLENT (free)
+
+    1. Open   $url
+    2. Create your free account, or log in.
+    3. Check the page shows this code, then press "Sign in":   $ucode
+
+  Waiting for you (up to $((expires / 60)) minutes; Ctrl-C to stop)...
+MSG
+  open_url "$url"
+  jq -n --arg d "$dev" '{device_code: $d}' >"$WORK/req"
+  deadline=$((SECONDS + expires))
+  while ((SECONDS < deadline)); do
+    sleep "$interval"
+    code=$(api POST /api/login/collect "$WORK/req")
+    case $code in
+      200)
+        tok=$(jq -r '.token // empty' "$WORK/api")
+        [[ $tok =~ $RE_TOKEN ]] || die "VOLENT answered without a usable sign-in; run volent login again."
+        conf_write token "$tok"
+        conf_write control "$CONTROL_URL"
+        conf_write account "$(jq -r '[.email, .org.name, .role, .expires_at] | map(. // "" | tostring | gsub("[\\t\\n]"; " ")) | join("\t")' "$WORK/api" | clean)"
+        rm -f -- "$CONF/volary"
+        TOKEN=$tok; tok=""
+        printf '\n'
+        say "signed in as $(jq -r '.email // "?"' "$WORK/api" | clean) ($(jq -r '.org.name // "?"' "$WORK/api" | clean))."
+        notify "Signed in"
+        cmd_status
+        return 0 ;;
+      202 | 000) ;;
+      403) die "the sign-in was refused in the browser. Run volent login to try again." ;;
+      410) die "the code expired. Run volent login for a new one." ;;
+      429) sleep "$interval" ;;
+      *) api_fail "$code" ;;
+    esac
+  done
+  die "no approval in time. Run volent login when you are ready."
+}
+
+cmd_logout() {
+  need_jq; hosted_control; work
+  if load_token; then
+    API_TIMEOUT=10 api DELETE /api/v1/session >/dev/null || true
+  fi
+  forget_sign_in
+  TOKEN=""
+  say "signed out on this computer."
+}
+
+# status_json -> the JSON the bar reads (and `volent status --json`):
+# {signed_in, control, email, org, current, approvals_waiting, volaries[, error]}
+status_json() {
+  local code email="" org="" want="" loc
+  loc=$(local_json)
+  status_json_hosted | jq --argjson l "$loc" '. + {local: $l}'
+}
+
+# On this computer, if this machine runs a volary: {state: up|starting|down, where}.
+local_json() {
+  local l w
+  l=$( (cmd_status_local --short) 2>/dev/null) || true
+  read -r l w <<<"${l:-down}" || true
+  [[ $l == up || $l == starting ]] || l=down
+  jq -n --arg s "$l" --arg w "${w:-}" '{state: $s, where: $w}'
+}
+
+status_json_hosted() {
+  local code email="" org="" want=""
+  if ! load_token; then
+    jq -n --arg c "$CONTROL_URL" '{signed_in: false, control: $c, approvals_waiting: 0, volaries: []}'
+    return 0
+  fi
+  [[ -s $CONF/account ]] && IFS=$'\t' read -r email org _ _ <"$CONF/account" || true
+  [[ -s $CONF/volary ]] && want=$(head -n 1 -- "$CONF/volary")
+  code=$(api GET /api/v1/volaries)
+  case $code in
+    200)
+      jq --arg c "$CONTROL_URL" --arg e "$email" --arg o "$org" --arg want "$want" '
+        ([.items[]? | select(type == "object" and (.name | type) == "string")]) as $v
+        | {signed_in: true, control: $c, email: $e, org: $o,
+           current: (if ($v | map(.name) | index($want)) != null then $want else ($v[0].name // null) end),
+           approvals_waiting: ([$v[] | .approvals_waiting // 0 | numbers] | add // 0),
+           volaries: $v}' "$WORK/api" 2>/dev/null \
+        || jq -n --arg c "$CONTROL_URL" --arg e "$email" --arg o "$org" \
+          '{signed_in: true, control: $c, email: $e, org: $o, current: null, approvals_waiting: 0, volaries: [], error: "bad answer"}' ;;
+    401)
+      forget_sign_in
+      jq -n --arg c "$CONTROL_URL" '{signed_in: false, control: $c, approvals_waiting: 0, volaries: []}' ;;
+    *)
+      jq -n --arg c "$CONTROL_URL" --arg e "$email" --arg o "$org" --arg s "$code" \
+        '{signed_in: true, control: $c, email: $e, org: $o, current: null, approvals_waiting: 0, volaries: [],
+          error: (if $s == "000" then "unreachable" else "HTTP " + $s end)}' ;;
+  esac
+}
+
+cmd_status() {
+  local json=0
+  case ${1:-} in
+    --json) json=1 ;;
+    --short | --local) cmd_status_local "$@"; return ;;
+    "") ;;
+    *) die "status: unknown option $1" ;;
+  esac
+  if ((json)); then
+    if ! command -v jq >/dev/null 2>&1; then printf '{"signed_in":false,"error":"jq is missing","approvals_waiting":0,"volaries":[]}\n'; return 0; fi
+    hosted_control; work
+    status_json
+    return 0
+  fi
+  ((json)) || offer_command
+  need_jq; hosted_control; work
+  status_json >"$WORK/st"
+  if [[ $(jq -r .signed_in "$WORK/st") != true ]]; then
+    printf '\n  Not signed in.\n\n  Sign in (free, nothing to install):  volent login\n\n'
+  else
+    printf '\n  Signed in as %s (%s) at %s\n\n' "$(jq -r '.email // "?"' "$WORK/st" | clean)" "$(jq -r '.org // "?"' "$WORK/st" | clean)" "$CONTROL_URL"
+    if [[ -n $(jq -r '.error // empty' "$WORK/st") ]]; then
+      printf '  Could not list your volaries just now (%s). Try again in a moment.\n\n' "$(jq -r .error "$WORK/st" | clean)"
+    elif [[ $(jq '.volaries | length' "$WORK/st") == 0 ]]; then
+      printf '  No volaries yet. Create your first one at %s\n\n' "$CONTROL_URL"
+    else
+      jq -r '.current as $cur | .volaries[] |
+        [(if .name == $cur then ">" else " " end), .name, (.state // "unknown"),
+         (if .where == "own_machine" then "your machine" else "hosted" end),
+         (if (.online == false) then "offline" else "" end),
+         (if (.approvals_waiting // 0) > 0 then "\(.approvals_waiting) waiting for your OK" else "" end)] | @tsv' "$WORK/st" | clean |
+        while IFS=$'\t' read -r mark name state where online appr; do
+          printf '  %s %-24s %-10s %-13s %s%s\n' "$mark" "$name" "$state" "$where" "${online:+$online  }" "$appr"
+        done
+      printf '\n  approvals     volent approvals   (decide in the browser: volent open approvals)\n'
+      printf '  agent steps   volent logs [AGENT]\n'
+      printf '  pick another  volent use NAME\n'
+      printf '  open VOLENT   volent open\n\n'
+    fi
+  fi
+  if node_pid >/dev/null 2>&1; then
+    say "a volary also runs on this machine (on this computer): volent status --local"
+  fi
+  return 0
+}
+
+# The volary the other commands use: `volent use`, else the first one.
+CUR=""
+need_volary() {
+  need_signed_in
+  status_json >"$WORK/st"
+  [[ $(jq -r .signed_in "$WORK/st") == true ]] || die "you are signed out (the sign-in expired or was revoked). Sign in again: volent login"
+  [[ -z $(jq -r '.error // empty' "$WORK/st") ]] || die "could not reach $CONTROL_URL ($(jq -r .error "$WORK/st" | clean)). Try again in a moment."
+  CUR=$(jq -r '.current // empty' "$WORK/st")
+  [[ -n $CUR ]] || die "no volaries in your account yet. Create one at $CONTROL_URL"
+  [[ $CUR =~ $RE_VOLARY ]] || die "unexpected volary name from $CONTROL_URL"
+}
+
+cmd_use() {
+  local name=${1:-}
+  [[ $name =~ $RE_VOLARY ]] || die "usage: volent use NAME   (see the names: volent status)"
+  need_signed_in
+  status_json >"$WORK/st"
+  jq -e --arg n "$name" '.volaries | map(.name) | index($n) != null' "$WORK/st" >/dev/null \
+    || die "no volary named $name in your account (see: volent status)"
+  conf_write volary "$name"
+  say "using $name"
+}
+
+cmd_approvals() {
+  local all=0 v code n total=0
+  [[ ${1:-} == --all ]] && all=1
+  need_volary
+  local names=("$CUR")
+  ((all)) && mapfile -t names < <(jq -r '.volaries[].name' "$WORK/st" | grep -E "$RE_VOLARY")
+  for v in "${names[@]}"; do
+    code=$(api GET "/api/v1/volaries/$v/approvals")
+    if [[ $code != 200 ]]; then
+      ((all)) && { printf '  %s: could not check (HTTP %s)\n' "$v" "$code"; continue; }
+      api_fail "$code"
+    fi
+    n=$(jq '[.items[]?] | length' "$WORK/api")
+    total=$((total + n))
+    ((n == 0)) && { printf '\n  %s: nothing waiting for your OK.\n' "$v"; continue; }
+    printf '\n  %s: %d waiting for your OK\n\n' "$v" "$n"
+    jq -r '.items[] | [(.agent // "?"), (.what // .required_for // "a step that needs your OK"),
+        (.step // "" | tostring), ((.artifact_sha256 // "")[0:12])] | @tsv' "$WORK/api" | clean |
+      while IFS=$'\t' read -r agent what stepn fp; do
+        printf '  - %s wants to %s\n      step %s, fingerprint %s\n' "$agent" "$what" "${stepn:-?}" "${fp:-?}"
+      done
+  done
+  printf '\n'
+  ((total > 0)) && printf '  Decide in your browser, where you see exactly what it will do:  volent open approvals\n\n'
+  return 0
+}
+
+cmd_logs() {
+  [[ ${1:-} == --local ]] && { shift; cmd_logs_local "$@"; return; }
+  local agent="" n="" code names a
+  while (($#)); do
+    case $1 in
+      -n) n=${2:-}; [[ $n =~ ^[0-9]{1,3}$ ]] || die "-n needs a number (up to 999)"; shift 2 ;;
+      -f) die "following is not available for hosted volaries yet; run volent logs again, or open VOLENT: volent open" ;;
+      -*) die "logs: unknown option $1" ;;
+      *) agent=$1; shift ;;
+    esac
+  done
+  need_volary
+  if [[ -n $agent ]]; then
+    [[ $agent =~ $RE_AGENT ]] || die "not an agent name: $agent"
+    names=("$agent")
+  else
+    code=$(api GET "/api/v1/volaries/$CUR/agents")
+    [[ $code == 200 ]] || api_fail "$code"
+    mapfile -t names < <(jq -r '.items[]?.name // empty' "$WORK/api" | grep -E "$RE_AGENT" | head -n 10)
+    ((${#names[@]})) || { printf '\n  %s has no agents yet. Add one at %s\n\n' "$CUR" "$CONTROL_URL"; return 0; }
+  fi
+  [[ -n $n ]] || n=$(( ${#names[@]} > 1 ? 8 : 30 ))
+  for a in "${names[@]}"; do
+    code=$(api GET "/api/v1/volaries/$CUR/agents/$a/journal?limit=$n")
+    [[ $code == 200 ]] || { [[ $code == 404 ]] && { printf '\n  %s: no such agent on %s\n' "$a" "$CUR"; continue; }; api_fail "$code"; }
+    printf '\n  %s on %s, newest first\n\n' "$a" "$CUR"
+    jq -r '.items[]? |
+      [(.step // "" | tostring),
+       (if (.at | type) == "number" then ((if .at > 100000000000 then .at / 1000 else .at end) | floor | todate) else (.at // "" | tostring) end),
+       (.status // "" | tostring),
+       ([.meta.event, .meta.tool, .meta.reason] | map(select(. != null) | tostring) | join("  "))] | @tsv' "$WORK/api" | clean |
+      while IFS=$'\t' read -r stepn at status detail; do
+        printf '  %5s  %-20s  %-16s  %s\n' "$stepn" "$at" "$status" "$detail"
+      done
+  done
+  printf '\n'
+}
+
+cmd_open() {
+  need_jq; hosted_control; work
+  local url=$CONTROL_URL v
+  if load_token; then
+    status_json >"$WORK/st"
+    v=$(jq -r '.current as $c | .volaries[]? | select(.name == $c) | .url // empty' "$WORK/st")
+    [[ $v == "$CONTROL_URL/"* && $v =~ ^[A-Za-z0-9:/._-]+$ ]] && url=$v
+  fi
+  [[ ${1:-} == approvals && $url != "$CONTROL_URL" ]] && url=$url/approvals
+  open_url "$url"
+}
+
+# The bar's menu: Omarchy's own picker when there is one, else a numbered list.
+cmd_menu() {
+  need_jq; hosted_control; work
+  local opts=() pick n self
+  self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  status_json >"$WORK/st"
+  local loc
+  loc=$(jq -r '.local.state // "down"' "$WORK/st")
+  if [[ $(jq -r .signed_in "$WORK/st") == true ]]; then
+    n=$(jq -r '.approvals_waiting // 0' "$WORK/st")
+    opts=("Status" "Open VOLENT")
+    if [[ $n =~ ^[0-9]+$ ]] && ((n > 0)); then opts+=("Approvals waiting ($n)"); else opts+=("Approvals"); fi
+    opts+=("Agent steps")
+  else
+    # First run: hosted (sign in, nothing installed) or on this computer (no account).
+    opts=("Hosted: sign in (free, nothing to install)")
+    [[ $loc == down ]] && opts+=("On this computer (no account)")
+    opts+=("Open VOLENT")
+  fi
+  if [[ $loc != down ]]; then
+    opts+=("This computer: status" "This computer: console log" "This computer: stop")
+  fi
+  [[ $(jq -r .signed_in "$WORK/st") == true ]] && opts+=("Sign out")
+  if ! [[ -t 0 && -t 1 ]] && graphical && command -v omarchy-menu-select >/dev/null 2>&1; then
+    pick=$(omarchy-menu-select VOLENT "${opts[@]}") || return 0
+  elif [[ -t 0 && -t 1 ]]; then
+    local PS3="VOLENT> "
+    select pick in "${opts[@]}"; do break; done
+    [[ -n ${pick:-} ]] || return 0
+  else
+    in_terminal menu; return 0
+  fi
+  case $pick in
+    Status) in_terminal status ;;
+    "Open VOLENT") cmd_open ;;
+    "Approvals waiting"*) cmd_open approvals ;;
+    Approvals) in_terminal approvals ;;
+    "Agent steps") in_terminal logs ;;
+    "Sign out") in_terminal logout ;;
+    "Hosted:"*) in_terminal login ;;
+    "On this computer"*) in_terminal up ;;
+    "This computer: status") in_terminal status --local ;;
+    "This computer: console log") in_terminal logs --local -f ;;
+    "This computer: stop") in_terminal down ;;
+  esac
+}
+
+in_terminal() { # run a volent command where a person can read it
+  if [[ -t 1 ]]; then
+    main "$@"
+  elif graphical && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+    setsid -f omarchy-launch-floating-terminal-with-presentation "'$(readlink -f -- "${BASH_SOURCE[0]}")' $*" >/dev/null 2>&1 9>&- </dev/null
+  else
+    die "run this in a terminal: volent $*"
+  fi
+}
+
+usage_local() {
+  cat <<'USE'
+volent -- on this computer: run a volary here under QEMU/KVM. No account needed;
+the image comes from VOLENT and is verified against a pinned key before it boots.
+
+  volent up [--image PATH|DIR]   verify the signed image, boot it, wait for health
+  volent fetch [--yes]           get the current image from VOLENT (no account needed)
+  volent status --local          is the local volary running, and what it says
+  volent logs --local [-f] [-n N]  its console log
+  volent down                    stop it and throw its scratch disk away
+  volent verify [--image PATH]   verify only; boot nothing
+  volent request                 ask VOLENT for the image
+  volent link | unlink           show this machine's volary in your account, or stop
+USE
+}
+
 fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
   local t=$1
   if ((t >= 3600)); then printf '%dh %02dm' $((t / 3600)) $((t % 3600 / 60))
@@ -945,16 +1364,23 @@ fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
 }
 
 usage() {
-  sed -n '2,11s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+  sed -n '2,13s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 main() {
   local cmd=${1:-help}
   (($#)) && shift
   case $cmd in
-    up) cmd_up "$@" ;;
+    login) cmd_login "$@" ;;
+    logout) cmd_logout "$@" ;;
     status) cmd_status "$@" ;;
+    use) cmd_use "$@" ;;
+    approvals) cmd_approvals "$@" ;;
     logs) cmd_logs "$@" ;;
+    open) cmd_open "$@" ;;
+    menu) cmd_menu "$@" ;;
+    # on this computer
+    up) cmd_up "$@" ;;
     down | stop) cmd_down "$@" ;;
     verify) cmd_verify "$@" ;;
     fetch) cmd_fetch "$@" ;;
@@ -962,7 +1388,7 @@ main() {
     link) cmd_link "$@" ;;
     unlink) cmd_unlink "$@" ;;
     agent) cmd_agent "$@" ;;
-    help | -h | --help) usage ;;
+    help | -h | --help) if [[ ${1:-} == --local ]]; then usage_local; else usage; fi ;;
     *) usage >&2; exit 2 ;;
   esac
 }

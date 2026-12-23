@@ -4,12 +4,13 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// A small VOLENT indicator for the Omarchy bar. It only reads `volent status
-// --short`; starting and stopping happen in a terminal, where the image
-// verification and the development-keys notice can be read.
-//   left click    start a node, or show its status when one is running
-//   right click   stop the running node
-//   middle click  follow the node's console log
+// The VOLENT icon in the Omarchy bar. It reads `volent status --json` (your
+// account at app.volent.dev) every 30 s and
+// shows a count when something is waiting for your OK.
+// It also shows a volary running on this computer (the no-account mode).
+//   left click    the VOLENT menu (first time: hosted, or on this computer)
+//   middle click  the current volary's recent agent steps
+//   right click   open VOLENT in the browser
 BarWidget {
   id: root
   moduleName: "volent"
@@ -17,14 +18,18 @@ BarWidget {
   // The plugin's own CLI, next to this file.
   readonly property string cli: decodeURIComponent(
     Qt.resolvedUrl("bin/volent").toString().replace(/^file:\/\//, ""))
-  property string nodeState: "down"     // down | starting | up
-  property string where: ""
+  property bool signedIn: false
+  property bool reachable: true
+  property string current: ""
+  property string currentState: ""
+  property int waiting: 0
+  property string localState: "down"
 
   function refresh() {
     if (!statusProc.running) statusProc.running = true
   }
 
-  function run(action) {
+  function inTerminal(action) {
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation",
                    "'" + root.cli + "' " + action])
     fast.kick()
@@ -32,11 +37,12 @@ BarWidget {
 
   function onButton(buttonCode) {
     if (buttonCode === Qt.RightButton) {
-      if (root.nodeState !== "down") root.run("down")
+      Util.execArgv([root.cli, "open"])
     } else if (buttonCode === Qt.MiddleButton) {
-      root.run("logs -f")
+      if (root.signedIn) root.inTerminal("logs")
     } else {
-      root.run(root.nodeState === "down" ? "up" : "status")
+      Util.execArgv([root.cli, "menu"])
+      fast.kick()
     }
   }
 
@@ -45,29 +51,38 @@ BarWidget {
 
   Process {
     id: statusProc
-    command: [root.cli, "status", "--short"]
+    command: [root.cli, "status", "--json"]
     stdout: StdioCollector {
       onStreamFinished: {
-        var parts = text.trim().split(" ")
-        root.nodeState = parts[0] === "up" || parts[0] === "starting" ? parts[0] : "down"
-        root.where = parts.length > 1 ? parts[1] : ""
+        var s = null
+        try { s = JSON.parse(text) } catch (e) { s = null }
+        if (!s) { root.reachable = false; return }
+        root.signedIn = s.signed_in === true
+        root.reachable = !s.error
+        root.waiting = typeof s.approvals_waiting === "number" ? s.approvals_waiting : 0
+        root.current = s.current || ""
+        root.currentState = ""
+        root.localState = (s.local && s.local.state) ? s.local.state : "down"
+        var vs = s.volaries || []
+        for (var i = 0; i < vs.length; i++)
+          if (vs[i].name === root.current) root.currentState = vs[i].state || ""
       }
     }
   }
 
-  // After a click, check every 2 s for half a minute so the icon follows the
-  // node as it starts or stops; otherwise every 10 s.
+  // After a click, check every 3 s for half a minute (a sign-in or a decision
+  // shows at once); otherwise every 30 s.
   Timer {
     id: fast
-    interval: 2000
+    interval: 3000
     repeat: true
     property int ticks: 0
     onTriggered: { root.refresh(); if (--ticks <= 0) stop() }
-    function kick() { ticks = 15; start() }
+    function kick() { ticks = 10; start() }
   }
 
   Timer {
-    interval: 10000
+    interval: 30000
     running: true
     repeat: true
     triggeredOnStart: true
@@ -78,15 +93,21 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "\uf132"
+    text: root.waiting > 0 ? "\uf132 " + root.waiting : "\uf132"
     slotSize: Style.bar.statusSlot
     fontSize: Style.font.caption
-    dimmed: root.nodeState !== "up"
-    tooltipText: root.nodeState === "up"
-        ? "VOLENT is running on " + root.where + "\nClick: status  ·  Right-click: stop  ·  Middle-click: log"
-      : root.nodeState === "starting"
-        ? "VOLENT is starting on " + root.where + "\nRight-click: stop  ·  Middle-click: log"
-      : "VOLENT is not running\nClick: start a node"
+    dimmed: root.currentState !== "running" && root.localState !== "up"
+    tooltipText: !root.signedIn && root.localState !== "down"
+        ? "VOLENT is " + (root.localState === "up" ? "running" : "starting") + " on this computer\nClick: menu"
+      : !root.signedIn
+        ? "VOLENT: AI agents in a sealed workspace\nClick: get started (free)"
+      : !root.reachable
+        ? "VOLENT: can't reach your account right now\nClick: menu  ·  Right-click: open VOLENT"
+      : root.current === ""
+        ? "VOLENT: no volary yet\nRight-click: open VOLENT to create one"
+      : "VOLENT: " + root.current + " is " + (root.currentState || "unknown")
+        + (root.waiting > 0 ? "\n" + root.waiting + " waiting for your OK" : "")
+        + "\nClick: menu  ·  Middle-click: agent steps  ·  Right-click: open VOLENT"
     onPressed: function(buttonCode) {
       root.onButton(buttonCode)
       root.refresh()
