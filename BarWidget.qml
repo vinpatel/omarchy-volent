@@ -5,10 +5,13 @@ import qs.Commons
 import qs.Ui
 
 // A small VOLENT indicator for the Omarchy bar. It only reads `volent status
-// --short`; starting and stopping happen in a terminal, where the image
+// --bar`; starting and stopping happen in a terminal, where the image
 // verification and the development-keys notice can be read.
-//   left click    start a node, or show its status when one is running
-//   right click   stop the running node
+//   left click    start a node, or show its status when one is running;
+//                 when the last start failed ("needs attention"): fix it
+//   right click   stop the running node; when none is running: get help
+//                 (the troubleshooting guide and a prefilled GitHub issue to
+//                 review in the browser; nothing is sent)
 //   middle click  follow the node's console log
 BarWidget {
   id: root
@@ -17,8 +20,8 @@ BarWidget {
   // The plugin's own CLI, next to this file.
   readonly property string cli: decodeURIComponent(
     Qt.resolvedUrl("bin/volent").toString().replace(/^file:\/\//, ""))
-  property string nodeState: "down"     // down | starting | up
-  property string where: ""
+  property string nodeState: "down"     // down | starting | up | attention
+  property string where: ""             // 127.0.0.1:port, or why it needs attention
 
   function refresh() {
     if (!statusProc.running) statusProc.running = true
@@ -32,9 +35,12 @@ BarWidget {
 
   function onButton(buttonCode) {
     if (buttonCode === Qt.RightButton) {
-      if (root.nodeState !== "down") root.run("down")
+      if (root.nodeState === "up" || root.nodeState === "starting") root.run("down")
+      else Util.execArgv([root.cli, "report"])
     } else if (buttonCode === Qt.MiddleButton) {
       root.run("logs -f")
+    } else if (root.nodeState === "attention") {
+      root.run("doctor --fix --up")
     } else {
       root.run(root.nodeState === "down" ? "up" : "status")
     }
@@ -45,12 +51,14 @@ BarWidget {
 
   Process {
     id: statusProc
-    command: [root.cli, "status", "--short"]
+    command: [root.cli, "status", "--bar"]
     stdout: StdioCollector {
       onStreamFinished: {
-        var parts = text.trim().split(" ")
-        root.nodeState = parts[0] === "up" || parts[0] === "starting" ? parts[0] : "down"
-        root.where = parts.length > 1 ? parts[1] : ""
+        var line = text.trim()
+        var cut = line.indexOf(" ")
+        var first = cut < 0 ? line : line.substring(0, cut)
+        root.nodeState = first === "up" || first === "starting" || first === "attention" ? first : "down"
+        root.where = cut < 0 ? "" : line.substring(cut + 1)
       }
     }
   }
@@ -81,12 +89,15 @@ BarWidget {
     text: "\uf132"
     slotSize: Style.bar.statusSlot
     fontSize: Style.font.caption
-    dimmed: root.nodeState !== "up"
-    tooltipText: root.nodeState === "up"
+    dimmed: root.nodeState === "down" || root.nodeState === "starting"
+    active: root.nodeState === "attention"
+    tooltipText: root.nodeState === "attention"
+        ? "VOLENT needs attention: " + root.where + "\nClick: fix it  ·  Right-click: get help"
+      : root.nodeState === "up"
         ? "VOLENT is running on " + root.where + "\nClick: status  ·  Right-click: stop  ·  Middle-click: log"
       : root.nodeState === "starting"
         ? "VOLENT is starting on " + root.where + "\nRight-click: stop  ·  Middle-click: log"
-      : "VOLENT is not running\nClick: start a node"
+      : "VOLENT is not running\nClick: start a node  ·  Right-click: get help"
     onPressed: function(buttonCode) {
       root.onButton(buttonCode)
       root.refresh()

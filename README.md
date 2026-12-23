@@ -26,6 +26,7 @@ Then click the VOLENT icon in the bar. The first click:
 3. downloads the public preview image, checks its signature and hash, starts it, and waits until it is healthy.
 
 Right-click stops it; middle-click follows its console log. From a terminal: `volent up`, `volent status`, `volent down`.
+If something stops it, the icon shows **needs attention**: click it and VOLENT fixes what it can (see [Troubleshooting](#troubleshooting)).
 
 Learn more at [volent.dev](https://volent.dev). Proof: every run is signed; see [volent.dev](https://volent.dev/benchmarks/).
 Hosted for teams: [volent.dev/pricing](https://volent.dev/pricing/). On a Mac or another Linux, use [volent-cli](https://github.com/vinpatel/volent-cli).
@@ -75,6 +76,8 @@ vLLM, Ollama. A mock model is built in for tests that need no key.
 | `volent down` | stops it and deletes its scratch disk and credential |
 | `volent verify [--image PATH\|DIR]` | the verification step alone; boots nothing |
 | `volent request` | opens the contact form for getting the image |
+| `volent doctor [--fix]` | checks everything that can stop a start; `--fix` repairs it (see Troubleshooting) |
+| `volent report` | opens this README's troubleshooting section and a prefilled GitHub issue for you to review; sends nothing |
 
 Before booting, `volent up` checks that the image manifest's ed25519 signature verifies
 against a public key pinned in `bin/volent` (never downloaded), and that the disk's sha256
@@ -133,8 +136,8 @@ A VOLENT icon appears in the bar:
 
 | click | what happens |
 |---|---|
-| left | starts a node (first time: sets everything up, see Try it), or shows its status |
-| right | stops the node |
+| left | starts a node (first time: sets everything up, see Quick start), or shows its status; when it needs attention, fixes it |
+| right | stops the node; when none is running, opens help (troubleshooting and a prefilled issue to review) |
 | middle | follows the node's console log |
 
 The first time it runs in a terminal, `volent` adds itself to `~/.local/bin` so you can type
@@ -150,6 +153,36 @@ Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 
 `VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`,
 `VOLENT_NO_LINK=1` (no `~/.local/bin` link), `VOLENT_NO_FETCH=1`, `VOLENT_NO_INSTALL=1`,
 `VOLENT_PREVIEW_URL` (where `fetch` looks; the signature check does not depend on it).
+
+## Troubleshooting
+
+Run `volent doctor` (or `volent help`). It checks, in order, everything that can stop a
+start, and prints ✓ or one line with the exact fix. `volent doctor --fix` repairs what it can.
+When `volent up` (or a click on the icon) fails, it runs the same checks by itself, fixes
+what is safe, and starts again; if that is not enough, the icon shows **needs attention**,
+and a click on it runs `volent doctor --fix` in a terminal.
+
+| check | if it fails |
+|---|---|
+| Omarchy desktop | Only the bar icon needs Omarchy; the `volent` command works on any Linux with KVM. |
+| QEMU and UEFI firmware | Missing on a fresh Omarchy. `volent doctor --fix` offers to add the Arch packages `qemu-base` and `edk2-ovmf` (asks for your password). |
+| CPU virtualization | Turn on Intel VT-x or AMD-V (SVM) in the firmware (BIOS/UEFI) setup and reboot. Inside a VM, turn on nested virtualization. |
+| `/dev/kvm` usable by you | Missing: as above. Not usable: `volent doctor --fix` offers to add you to the `kvm` group (password); then log out and back in once. |
+| Disk space and folders | About 1 GB free is needed. A folder left owned by root (from running volent as root) is offered back to you (password). |
+| Leftovers of a crashed run | A stale pid file, scratch disk or console-log reader, a half-finished download: removed automatically. |
+| Image source reachable | Needed only for the first download. Check your connection, proxy or firewall; a failed download is retried. |
+| Image signature and sha256 | A damaged or half-downloaded preview is downloaded again and checked. An image you supplied yourself is never changed: get a fresh copy. |
+| Control port | If 47800 is taken, the next free port is used; if a whole range is taken, one above 49152. |
+| Why the last start stopped | The last error, in plain words (for example: another VM program such as VirtualBox holds the CPU's virtualization; not enough memory, try `VOLENT_MEM_MB=1024 volent up`), and the console's last complaint (`volent logs`). |
+
+Things that need your password are never done silently: in a terminal you get one
+question; without one, a notification whose button opens a terminal running the fix.
+
+Still stuck? `volent report`, or right-click the icon while it is stopped. It opens this
+section and a [GitHub issue](https://github.com/vinpatel/omarchy-volent/issues/new) filled in
+with what `volent doctor` sees (your home folder, user and host names taken out). Read it,
+change anything, and submit it only if you want to. Nothing is sent by the plugin, and it
+has no telemetry or trackers.
 
 ## Remove
 

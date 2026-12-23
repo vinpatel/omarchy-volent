@@ -10,9 +10,12 @@
 #   volent request                 ask VOLENT for the image
 #   volent link                    see and control this volary from your free account
 #   volent unlink                  stop connecting this machine to your account
+#   volent doctor [--fix]          check what could stop it starting; --fix repairs it
+#   volent report                  open a prefilled GitHub issue to review (sends nothing)
 #
-# Runs as you. The one system change it makes is adding QEMU and UEFI
-# firmware when they are missing, with your password. Everything else this writes lives under
+# Runs as you. The only system changes it makes are adding QEMU and UEFI firmware
+# when they are missing, and (from 'volent doctor --fix') adding you to the kvm
+# group: each only after you say yes, with your password. Everything else this writes lives under
 # ~/.local/state/volent; images are read from ~/.local/share/volent/images.
 
 set -euo pipefail
@@ -24,6 +27,13 @@ VOLENT_PUBKEY_SPKI_B64='MCowBQYDK2VwAyEA6q2sxOHtS3Bz3PLCVn33qKHiIWJ3D72Xv4P8WZen
 
 IMAGES_DIR="${VOLENT_IMAGES_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/volent/images}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/volent/node"
+STATE_ROOT="${STATE%/*}"
+ATTENTION="$STATE_ROOT/attention"     # one line: why the last start failed (the bar shows it)
+LAST_ERROR="$STATE_ROOT/last-error"   # the message the last 'volent up' stopped with
+FIRST_OK="$STATE_ROOT/first-boot-done"
+REPO_URL="https://github.com/vinpatel/omarchy-volent"
+HELP_URL="$REPO_URL#troubleshooting"
+KVM_DEV="${VOLENT_KVM_DEV:-/dev/kvm}"
 SIGNUP_URL="https://app.volent.dev/signup"
 # Where the public preview is published. The files there are NOT trusted: the
 # signed manifest is checked against the key above, and the disk against the
@@ -40,8 +50,15 @@ HEALTH_TIMEOUT="${VOLENT_TIMEOUT:-180}"
 SELF_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 
 say() { printf 'volent: %s\n' "$*"; }
-die() { printf 'volent: %s\n' "$*" >&2; exit 1; }
+# While 'volent up' runs, the message it stops with is kept for 'volent doctor'.
+RECORD_ERR=""
+record_error() {
+  [[ -n $RECORD_ERR ]] && { mkdir -p -- "$STATE_ROOT" && printf '%s\n' "$1" >"$LAST_ERROR"; } 2>/dev/null
+  return 0
+}
+die() { record_error "$*"; printf 'volent: %s\n' "$*" >&2; exit 1; }
 refuse() {
+  record_error "REFUSED -- $1"
   printf '\nvolent: REFUSED -- %s\n' "$1" >&2
   shift
   local line
@@ -70,8 +87,13 @@ INCOMING=""
 LAUNCHING=0
 cleanup_work() {
   # 'volent up' failed after the log keeper started and QEMU is not running:
-  # end the keeper rather than leave it waiting on the pipe.
-  if ((LAUNCHING)) && ! node_pid >/dev/null; then stop_log_keeper; fi
+  # end the keeper rather than leave it waiting on the pipe, and throw the
+  # scratch disk and credential away (the console log and QEMU's message stay).
+  if ((LAUNCHING)) && ! node_pid >/dev/null; then
+    stop_log_keeper
+    find "$STATE" -mindepth 1 -maxdepth 1 ! -name serial.log ! -name serial.log.1 ! -name qemu.err \
+      -exec rm -rf -- {} + 2>/dev/null || true
+  fi
   [[ -n $WORK ]] && rm -rf -- "$WORK"
   [[ -n $INCOMING ]] && rm -rf -- "$INCOMING"
   return 0
@@ -208,15 +230,17 @@ find_manifest() { # find_manifest <file-or-dir> -> path of the one *.manifest
   esac
 }
 
+NO_IMAGE_ERR="no image on this machine yet"
 no_image() {
   # In a terminal (the bar icon opens one), `volent up` with no image fetches the
   # public preview: starting one is the request. Scripts get the message below
   # instead, so nothing downloads unseen. VOLENT_NO_FETCH=1 turns this off.
   if [[ -t 0 && -t 1 && -z ${VOLENT_NO_FETCH:-} ]]; then
     say "no image here yet; fetching the public preview (about 130 MB, verified before use)..."
-    cmd_fetch --yes && return 0
+    FETCH_FROM_UP=1 cmd_fetch --yes && return 0
     exit 1
   fi
+  record_error "$NO_IMAGE_ERR"
   cat <<EOF
 
 No VOLENT image on this machine yet ($IMAGES_DIR is empty). Two ways to get one:
@@ -272,6 +296,7 @@ cmd_fetch() {
   say "asking $PREVIEW_URL for the current preview..."
   if ! dl "$PREVIEW_URL/PREVIEW" "$INCOMING/PREVIEW" 1024 2>/dev/null; then
     rm -rf -- "$INCOMING"; INCOMING=""
+    record_error "could not download the public preview from $PREVIEW_URL"
     cat >&2 <<EOF
 
 The public preview image is not available for download right now
@@ -284,7 +309,9 @@ Already have an image? Put it in $IMAGES_DIR, or run:
   volent up --image /path/to/image-folder
 
 EOF
-    open_url "$SIGNUP_URL"
+    # From 'volent up' a failed download is first retried by 'volent doctor';
+    # a network blip should not open the sign-up page.
+    [[ -n ${FETCH_FROM_UP:-} ]] || open_url "$SIGNUP_URL"
     exit 1
   fi
   base=$(head -n 1 "$INCOMING/PREVIEW" | tr -d '[:space:]')
@@ -432,7 +459,8 @@ resolve_image() { # resolve_image <arg-or-empty> -> sets MAN, or runs the sign-u
 OVMF_CODE=""; OVMF_VARS=""
 find_ovmf() {
   local t
-  for t in /usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF; do
+  # shellcheck disable=SC2086  # VOLENT_OVMF_DIRS is a space-separated list
+  for t in ${VOLENT_OVMF_DIRS:-/usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF}; do
     if [[ -f $t/OVMF_CODE.4m.fd && -f $t/OVMF_VARS.4m.fd ]]; then
       OVMF_CODE=$t/OVMF_CODE.4m.fd; OVMF_VARS=$t/OVMF_VARS.4m.fd; return 0
     fi
@@ -465,8 +493,8 @@ check_host() {
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
   ((${#missing[@]} == 0)) || die "missing: ${missing[*]}. Install the Arch packages qemu-base and edk2-ovmf, then run this again."
-  [[ -r /dev/kvm && -w /dev/kvm ]] \
-    || die "/dev/kvm is not usable by $(id -un). VOLENT needs hardware virtualization (KVM): enable VT-x/AMD-V in firmware, and check the kvm group."
+  [[ -r $KVM_DEV && -w $KVM_DEV ]] \
+    || die "$KVM_DEV is not usable by $(id -un). VOLENT needs hardware virtualization (KVM): enable VT-x/AMD-V in firmware, and check the kvm group."
   find_ovmf || die "no UEFI firmware found. Install the Arch package edk2-ovmf, then run this again."
 }
 
@@ -490,12 +518,66 @@ pick_port() {
   for ((p = PORT_BASE; p < PORT_BASE + 100; p++)); do
     port_free "$p" && { printf '%s\n' "$p"; return 0; }
   done
+  # All of them taken (other programs): look higher up rather than fail.
+  local i
+  for ((i = 0; i < 300; i++)); do
+    p=$((49152 + RANDOM % 16000))
+    port_free "$p" && { printf '%s\n' "$p"; return 0; }
+  done
   die "no free port in 127.0.0.1:$PORT_BASE-$((PORT_BASE + 99)); set VOLENT_PORT"
 }
 
 # --- commands ------------------------------------------------------------------
 
+# 'volent up' runs once; if it fails, 'volent doctor' checks the machine, fixes
+# what is safe to fix without asking, and starts it once more. What it cannot
+# fix is left as "needs attention" for the bar, with the exact fix.
 cmd_up() {
+  local rc=0 image_arg="" err
+  [[ ${1:-} == --image ]] && image_arg=${2:-}
+  up_attempt "$@" || rc=$?
+  ((rc == 0)) && return 0
+  ((rc >= 128)) && exit "$rc"                       # interrupted (Ctrl-C)
+  [[ -n ${VOLENT_NO_DOCTOR:-} ]] && exit "$rc"
+  err=$(head -n 1 -- "$LAST_ERROR" 2>/dev/null || true)
+  # Not faults: a scripted 'volent up' with no image yet (it said what to do),
+  # and another 'volent up' or 'volent down' still running.
+  [[ $err == "$NO_IMAGE_ERR" || $err == "another 'volent up'"* ]] && exit "$rc"
+  {
+    printf '\nvolent: that did not start; checking this machine (volent doctor)...\n\n'
+    doctor_run auto "$image_arg" || true
+  } >&2
+  if ((D_FIXED > 0 && D_FAIL == 0)); then
+    say "fixed what stopped it; starting again..." >&2
+    rc=0
+    PORT_BASE=$D_PORT_BASE up_attempt "$@" || rc=$?
+    ((rc == 0)) && return 0
+    ((rc >= 128)) && exit "$rc"
+    err=$(head -n 1 -- "$LAST_ERROR" 2>/dev/null || true)
+  fi
+  err=${D_FIRST:-${err:-VOLENT did not start}}
+  set_attention "$err"
+  [[ -t 0 && -t 1 ]] || attention_notify "$err"
+  printf '\nvolent: did not start: %s. After the fix above: volent doctor --fix  ·  stuck? volent report\n' "${err%.}" >&2
+  exit "$rc"
+}
+
+# One start, in a subshell so that its own exits and traps stay inside it.
+up_attempt() {
+  local rc
+  set +e
+  (
+    set -e
+    trap cleanup_work EXIT
+    RECORD_ERR=1
+    up_once "$@"
+  )
+  rc=$?
+  set -e
+  return "$rc"
+}
+
+up_once() {
   offer_command
   local image_arg="" port pid t0 code i
   while (($#)); do
@@ -562,7 +644,7 @@ cmd_up() {
 
   say "booting on KVM ($CPUS vCPU, ${MEM_MB} MiB); control API -> 127.0.0.1:$port"
   t0=$(date +%s)
-  qemu-system-x86_64 \
+  if ! qemu-system-x86_64 \
     -name volent \
     -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEM_MB" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
@@ -573,8 +655,13 @@ cmd_up() {
     -device virtio-net-pci,netdev=n0 \
     -display none -monitor none \
     -chardev "pipe,id=ser0,path=$STATE/serial" -serial chardev:ser0 \
-    -pidfile "$STATE/qemu.pid" -daemonize 9>&- \
-    || die "QEMU did not start (see the message above)."
+    -pidfile "$STATE/qemu.pid" -daemonize 9>&- 2>"$STATE/qemu.err"; then
+    cat -- "$STATE/qemu.err" >&2
+    printf 'QEMU did not start: %s\n' "$(tr -s '\n' ' ' <"$STATE/qemu.err" | head -c 400)" >"$LAST_ERROR"
+    RECORD_ERR=""
+    die "QEMU did not start (see the message above)."
+  fi
+  [[ -s $STATE/qemu.err ]] && cat -- "$STATE/qemu.err" >&2
 
   pid=$(node_pid) || die "QEMU started but is not running; see: volent logs"
   say "QEMU pid $pid; waiting for the node to report healthy (up to ${HEALTH_TIMEOUT}s)..."
@@ -599,7 +686,16 @@ VOLENT is up -- healthy after $(( $(date +%s) - t0 ))s.
 
 EOF
   LAUNCHING=0
+  rm -f -- "$ATTENTION" "$LAST_ERROR"
+  if [[ ! -e $FIRST_OK ]]; then
+    : >"$FIRST_OK" 2>/dev/null || true
+    printf "You're all set: VOLENT is running on this machine. If anything goes wrong later: volent doctor, or %s\n" "$HELP_URL"
+    printf 'If VOLENT is useful to you, a star on GitHub helps others find it: %s\n\n' "$REPO_URL"
+  fi
   notify "Node is up on 127.0.0.1:$port"
+  # The node is up: let go of the up/down lock before the (long) account offer,
+  # so 'volent down' works meanwhile and nothing started from here inherits it.
+  exec 9>&-
   # First run in a terminal: offer the free account link (see and control it
   # from any browser). Skipped when linked, without a terminal, or VOLENT_NO_ACCOUNT=1.
   if [[ -t 0 && -t 1 && -z ${VOLENT_NO_ACCOUNT:-} ]] && ! linked && command -v jq >/dev/null 2>&1; then
@@ -610,6 +706,14 @@ EOF
 cmd_status() {
   local short=0 pid port code
   [[ ${1:-} == --short ]] && short=1
+  # For the bar: like --short, plus "attention <why>" when the last start failed.
+  if [[ ${1:-} == --bar ]]; then
+    if ! node_pid >/dev/null && [[ -s $ATTENTION ]]; then
+      printf 'attention %s\n' "$(head -n 1 -- "$ATTENTION")"
+      return 0
+    fi
+    short=1
+  fi
   ((short)) || offer_command
   if ! pid=$(node_pid); then
     if ((short)); then echo down; else
@@ -831,7 +935,7 @@ EOF
     systemctl --user daemon-reload && systemctl --user enable --now "$AGENT_UNIT" >/dev/null 2>&1 \
       && systemctl --user restart "$AGENT_UNIT" && { say "connected (runs after every login: $AGENT_UNIT)"; return 0; }
   fi
-  setsid -f "$self" agent >/dev/null 2>&1 </dev/null && say "connected (until you log out; run volent link again after)"
+  setsid -f "$self" agent >/dev/null 2>&1 </dev/null 9>&- && say "connected (until you log out; run volent link again after)"
 }
 
 # Off for future logins, without stopping the running agent (it is exiting).
@@ -937,6 +1041,482 @@ cmd_agent() {
   done
 }
 
+# --- doctor: what stops a first run, and the safe fixes ----------------------------
+#
+# Every check prints ✓, or one plain line saying what is wrong and the exact fix.
+#   check  only look (volent doctor, volent help)
+#   fix    also fix what is safe without asking, and offer once (in a terminal)
+#          what needs your password (volent doctor --fix)
+#   auto   like fix, run by a failed 'volent up' (which then starts once more)
+# Safe fixes touch only VOLENT's own files and processes: leftovers of a crashed
+# run, a damaged or half-downloaded preview (downloaded again), a taken port.
+
+D_FAIL=0; D_WARN=0; D_FIXED=0; D_FIRST=""; D_PORT_BASE=$PORT_BASE; DOCTOR_UP=0
+d_ok() { printf '  ✓ %s\n' "$1"; }
+d_fixed() { D_FIXED=$((D_FIXED + 1)); printf '  ✓ %s (fixed)\n' "$1"; }
+d_note() { printf '    %s\n' "$@"; }
+d_warn() { D_WARN=$((D_WARN + 1)); printf '  ! %s\n' "$1"; shift; (($#)) && d_note "$@"; return 0; }
+d_bad() {
+  D_FAIL=$((D_FAIL + 1))
+  [[ -n $D_FIRST ]] || D_FIRST=$1
+  printf '  ✗ %s\n' "$1"; shift; (($#)) && d_note "$@"; return 0
+}
+
+# PIDs of processes (yours) holding the up/down lock open.
+lock_holders() {
+  local fd pid
+  [[ -e $LOCK ]] || return 0
+  find /proc/[0-9]*/fd -maxdepth 1 -lname "$LOCK" 2>/dev/null | while read -r fd; do
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    [[ $pid == "$$" ]] || printf '%s\n' "$pid"
+  done | sort -u
+}
+
+# QEMU processes of yours running THIS node's disk, whatever the pidfile says.
+our_qemus() {
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -f '^qemu-system' 2>/dev/null); do
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null \
+      | grep -qxF -- "if=none,id=disk0,format=qcow2,file=$STATE/disk.qcow2" && printf '%s\n' "$pid"
+  done
+  return 0
+}
+
+reach_source() { # reach_source -> 0 if the image source answers; error text on stdout otherwise
+  curl -sS --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 6 --max-time 10 --max-filesize 1024 -o /dev/null -- "$PREVIEW_URL/PREVIEW" 2>&1 >/dev/null \
+    | head -n 1
+  return "${PIPESTATUS[0]}"
+}
+
+free_kb() { df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
+existing_dir() { local d=$1; while [[ ! -d $d ]]; do d=$(dirname -- "$d"); done; printf '%s\n' "$d"; }
+
+# Fetch the preview again, retrying with a pause between tries.
+refetch_preview() {
+  local i
+  for i in 0 3 10; do
+    ((i)) && { say "trying the download again in ${i}s..."; sleep "$i"; }
+    (WORK=""; FETCH_FROM_UP=1; trap cleanup_work EXIT; cmd_fetch --yes) && return 0
+  done
+  return 1
+}
+
+# What the last failed start said, in plain words.
+explain_error() { # explain_error <message>
+  case $1 in
+    *"resource busy"*)
+      d_note "Another virtual machine program (VirtualBox, VMware) is using the CPU's virtualization." \
+             "Fix: close it, then: volent up" ;;
+    *"host forwarding"* | *"Address already in use"* | *"Could not set up host"*)
+      d_note "The control port was taken by another program at the last moment." ;;
+    *"allocate memory"* | *"cannot set up guest memory"* | *"Cannot allocate"*)
+      d_note "Not enough free memory for ${MEM_MB} MiB." \
+             "Fix: close some programs, or start a smaller one: VOLENT_MEM_MB=1024 volent up" ;;
+    *"no healthy answer"*)
+      d_note "It booted but did not answer in time. Fix: volent down, then volent up; if it repeats: volent report" ;;
+    *"stopped while booting"*)
+      d_note "It stopped while booting. See the console: volent logs; if it repeats: volent report" ;;
+    *"could not download"*)
+      d_note "The download did not finish. Fix: check your connection, then: volent up" ;;
+  esac
+}
+
+doctor_run() { # doctor_run check|fix|auto [image-arg]
+  local mode=$1 image_arg=${2:-} fix=0 tty=0 lock=0 busy=0
+  local t pid cmd grp me holders=() pkgs=() missing=() priv=()
+  local running=0 man="" man_err="" have_image=0 net_err="" net_ok=0 out d kb port p err line
+  [[ $mode == check ]] || fix=1
+  [[ -t 0 && -t 1 ]] && tty=1
+  D_FAIL=0; D_WARN=0; D_FIXED=0; D_FIRST=""; D_PORT_BASE=$PORT_BASE
+  me=$(id -un)
+
+  # 1. The desktop.
+  if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then d_ok "Omarchy desktop"
+    else d_ok "Omarchy (outside the desktop session: only the volent command works from here)"; fi
+  else
+    d_warn "not Omarchy: the bar icon needs Omarchy; the volent command works on any Linux with KVM"
+  fi
+
+  # 2. Tools Omarchy already has.
+  for t in curl openssl sha256sum base64 flock setsid stdbuf mkfifo; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  if ((${#missing[@]})); then
+    d_bad "missing tools: ${missing[*]}" "Fix: install the Arch packages coreutils, curl, openssl and util-linux"
+  fi
+
+  # 3. QEMU and 4. UEFI firmware.
+  if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v qemu-img >/dev/null 2>&1; then
+    if out=$(qemu-system-x86_64 --version 2>&1 | head -n 1) && [[ $out == *QEMU* ]]; then
+      d_ok "QEMU installed (${out##*version })"
+    else
+      d_bad "QEMU is installed but does not run: ${out:0:200}" "Fix: update the system (omarchy-update), then: volent doctor"
+    fi
+  else
+    pkgs+=(qemu-base)
+    d_bad "QEMU is not installed" "Fix: omarchy-pkg-add qemu-base   (asks for your password; volent doctor --fix offers it)"
+  fi
+  if find_ovmf; then d_ok "UEFI firmware installed"
+  else
+    pkgs+=(edk2-ovmf)
+    d_bad "UEFI firmware is not installed" "Fix: omarchy-pkg-add edk2-ovmf   (asks for your password; volent doctor --fix offers it)"
+  fi
+
+  # 5. CPU virtualization and 6. /dev/kvm.
+  if grep -qwE 'vmx|svm' /proc/cpuinfo 2>/dev/null; then
+    if grep -qw svm /proc/cpuinfo; then d_ok "CPU virtualization (AMD-V)"; else d_ok "CPU virtualization (VT-x)"; fi
+  else
+    d_bad "the CPU reports no hardware virtualization" \
+          "Fix: turn on Intel VT-x or AMD-V (SVM) in the firmware (BIOS/UEFI) setup and reboot;" \
+          "inside a virtual machine, turn on nested virtualization"
+  fi
+  if [[ ! -e $KVM_DEV ]]; then
+    d_bad "$KVM_DEV is missing" \
+          "Fix: turn on VT-x/AMD-V in the firmware (BIOS/UEFI) setup and reboot;" \
+          "if it is on, load the module as root: modprobe kvm_intel (or kvm_amd)"
+  elif [[ -r $KVM_DEV && -w $KVM_DEV ]]; then
+    d_ok "$KVM_DEV is usable by you"
+  else
+    grp=$(stat -c %G -- "$KVM_DEV" 2>/dev/null || echo '?')
+    if [[ $grp == kvm ]] && getent group kvm | cut -d: -f4 | tr ',' '\n' | grep -qxF -- "$me"; then
+      d_bad "$KVM_DEV: you are in the kvm group, but this session started before that" "Fix: log out and back in (or reboot)"
+    elif [[ $grp == kvm ]]; then
+      priv+=(kvm)
+      d_bad "$KVM_DEV is not usable by $me (it belongs to the kvm group)" \
+            "Fix: as root: usermod -aG kvm $me, then log out and back in   (volent doctor --fix offers it)"
+    else
+      d_bad "$KVM_DEV is not usable by $me (owner group: $grp)" \
+            "Fix: it should be readable and writable by everyone (crw-rw-rw- root kvm); reboot, or check its udev rule"
+    fi
+  fi
+
+  # 7. Room and permission to write.
+  for d in "$STATE_ROOT" "$IMAGES_DIR"; do
+    mkdir -p -- "$d" 2>/dev/null || true
+    if [[ ! -d $d || ! -w $d ]] || ! { : >"$d/.volent-write-test"; } 2>/dev/null; then
+      priv+=("chown:$d")
+      d_bad "$d is not writable by you (owner: $(stat -c %U -- "$(existing_dir "$d")" 2>/dev/null || echo '?'))" \
+            "Fix: as root: chown -R $me: $d   (volent doctor --fix offers it)"
+      continue
+    fi
+    rm -f -- "$d/.volent-write-test"
+    t=$(find "$d" -maxdepth 3 ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+    if [[ -n $t ]]; then
+      priv+=("chown:$d")
+      d_bad "$t belongs to $(stat -c %U -- "$t" 2>/dev/null || echo another user) (was volent run as root?)" \
+            "Fix: as root: chown -R $me: $d   (volent doctor --fix offers it)"
+    fi
+  done
+  kb=$(free_kb "$(existing_dir "$STATE_ROOT")"); t=$(free_kb "$(existing_dir "$IMAGES_DIR")")
+  [[ -n $t && -n $kb && $t -lt $kb ]] && kb=$t
+  if [[ -z $kb ]]; then d_warn "could not tell how much disk space is free"
+  elif ((kb < 1048576)); then
+    d_bad "only $((kb / 1024)) MB free on disk; the image and its working copy need about 1 GB" \
+          "Fix: free some space (old downloads, caches), then: volent up"
+  else d_ok "free disk space: $((kb / 1048576)) GB"; fi
+
+  # 8. Leftovers of an earlier run: the lock, the pid, the scratch disk, downloads.
+  mapfile -t holders < <(lock_holders)
+  for pid in "${holders[@]}"; do
+    cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+    if [[ $cmd == *volent*" agent"* ]] && ((fix)); then
+      # An account agent started by an older version kept the lock open: restart it.
+      kill -TERM "$pid" 2>/dev/null || true
+      linked && (start_agent >/dev/null 2>&1) || true
+      d_fixed "the account connection was holding the start/stop lock; restarted it"
+    elif [[ $cmd == *volent*" up"* || $cmd == *volent*" down"* || $cmd == *volent*" doctor"* ]]; then
+      busy=1
+      d_warn "another 'volent up' or 'volent down' is running (pid $pid)" "wait for it to finish, or close the terminal running it"
+    else
+      busy=1
+      d_bad "the start/stop lock is held by pid $pid (${cmd:0:120})" "Fix: end that program (kill $pid), then: volent up"
+    fi
+  done
+  if ((fix && !busy)); then
+    exec 9>"$LOCK"
+    flock -n 9 && lock=1
+  fi
+  pid=$(node_pid) && running=1
+  out=""
+  # A QEMU of ours on this node's disk that the pidfile does not name.
+  for p in $(our_qemus); do
+    [[ $p == "${pid:-}" ]] && continue
+    if ((lock)); then
+      kill -TERM "$p" 2>/dev/null && d_fixed "stopped an untracked VOLENT QEMU (pid $p) left by a crashed run"
+    else
+      d_bad "a VOLENT QEMU (pid $p) is running untracked" "Fix: volent doctor --fix (or: kill $p)"
+    fi
+    out=1
+  done
+  if ((!running)); then
+    if keeper_alive; then
+      if ((lock)); then stop_log_keeper; d_fixed "ended a console-log reader left by a crashed run"
+      else d_bad "a console-log reader from a crashed run is still there" "Fix: volent doctor --fix"; fi
+      out=1
+    fi
+    if [[ -e $STATE/qemu.pid || -e $STATE/disk.qcow2 ]] || compgen -G "$STATE/base.*" >/dev/null; then
+      if ((lock)); then
+        stop_log_keeper
+        find "$STATE" -mindepth 1 -maxdepth 1 ! -name serial.log ! -name serial.log.1 -exec rm -rf -- {} +
+        d_fixed "removed the scratch disk and pid file a crashed run left behind"
+      else
+        d_bad "a crashed run left its scratch disk and pid file behind" "Fix: volent doctor --fix (or: volent down)"
+      fi
+      out=1
+    fi
+  fi
+  if [[ -d $IMAGES_DIR ]]; then
+    for d in "$IMAGES_DIR"/.incoming.*; do
+      [[ -d $d ]] || continue
+      [[ -n $(find "$d" -mmin -10 -print -quit 2>/dev/null) ]] && continue   # a download in progress
+      if ((fix)); then rm -rf -- "$d" && d_fixed "removed a half-finished download (${d##*/})"
+      else d_bad "a half-finished download is taking space: $d" "Fix: volent doctor --fix"; fi
+      out=1
+    done
+    if [[ -d $IMAGES_DIR/preview.old && ! -e $IMAGES_DIR/preview ]]; then
+      if ((fix)); then mv -- "$IMAGES_DIR/preview.old" "$IMAGES_DIR/preview" && d_fixed "put back the preview an interrupted update had moved aside"
+      else d_bad "an interrupted update left the preview in $IMAGES_DIR/preview.old" "Fix: volent doctor --fix"; fi
+      out=1
+    fi
+  fi
+  [[ -n $out ]] || d_ok "no leftovers from an earlier run"
+
+  # 9. Network reach to the image source, and 10. the image itself.
+  if [[ -n $image_arg ]]; then
+    man=$(find_manifest "$image_arg" 2>&1) || { man_err=${man#volent: }; man=""; }
+    [[ -n $man || -n $man_err ]] || man_err="no VOLENT image manifest (*.manifest) found at $image_arg"
+  else
+    man=$(find_manifest "$IMAGES_DIR" 2>&1) || { man_err=${man#volent: }; man=""; }
+  fi
+  [[ -n $man ]] && have_image=1
+  net_err=$(reach_source) && net_ok=1
+  if ((!net_ok && fix && !have_image)); then
+    for t in 3 10; do
+      sleep "$t"; net_err=$(reach_source) && { net_ok=1; break; }
+    done
+  fi
+  if ((net_ok)); then d_ok "the image source answers (${PREVIEW_URL#https://})"
+  elif ((have_image)); then
+    d_warn "cannot reach the image source (${PREVIEW_URL#https://}); not needed now, the image is already here"
+  else
+    d_bad "cannot reach the image source to download the image: ${net_err:-no answer}" \
+          "Fix: check your internet connection (or proxy/firewall), then: volent up"
+  fi
+
+  if ((have_image)); then
+    # shellcheck disable=SC2030,SC2031  # a private WORK for the subshell, on purpose
+    out=$( (WORK=""; trap cleanup_work EXIT; verify_image "$man") 2>&1 ) && err="" || err=$(grep -m1 -A1 'REFUSED' <<<"$out" | tr -s '\n ' ' ' | sed 's/^ *volent: //')
+    if [[ -z $err ]]; then
+      line=$(grep -m1 '^volent: image:' <<<"$out" | sed 's/^volent: image: *//; s/ -- verified$//')
+      d_ok "image: ${line:-$man}, signature and sha256 verify"
+    elif [[ $man == "$IMAGES_DIR/preview/"* ]]; then
+      if ((lock && net_ok)) && [[ -z ${VOLENT_NO_FETCH:-} ]]; then
+        say "the downloaded preview is damaged ($err); downloading it again..."
+        rm -rf -- "$IMAGES_DIR/.preview.damaged"
+        mv -- "$IMAGES_DIR/preview" "$IMAGES_DIR/.preview.damaged"
+        if refetch_preview; then
+          rm -rf -- "$IMAGES_DIR/.preview.damaged"
+          d_fixed "the downloaded preview was damaged; downloaded and verified it again"
+        else
+          rm -rf -- "$IMAGES_DIR/preview"; mv -- "$IMAGES_DIR/.preview.damaged" "$IMAGES_DIR/preview"
+          d_bad "the downloaded preview is damaged and downloading it again failed" "Fix: check your connection, then: volent doctor --fix"
+        fi
+      else
+        d_bad "the downloaded preview is damaged or incomplete: $err" "Fix: volent doctor --fix (downloads it again and checks it)"
+      fi
+    else
+      d_bad "the image at $(dirname -- "$man") does not verify: $err" \
+            "Fix: get a fresh copy of it; VOLENT boots only images whose signature and sha256 check out"
+    fi
+  elif [[ -n $man_err ]]; then
+    d_bad "${man_err%%$'\n'*}" "Fix: keep one image there, or choose one: volent up --image DIR"
+  elif ((net_ok)); then
+    d_ok "no image yet: 'volent up' (or a click on the bar icon) downloads the public preview, about 130 MB"
+  fi
+
+  # 11. Ports, and the node itself.
+  if ((running)); then
+    port=$(<"$STATE/port"); work
+    # shellcheck disable=SC2031
+    if [[ $(health "$port" "$WORK/doctor-h.json") == 200 ]]; then d_ok "VOLENT is running and healthy on 127.0.0.1:$port"
+    else d_warn "VOLENT is running on 127.0.0.1:$port but not answering yet" "see what it is doing: volent logs -f"; fi
+  else
+    port=""
+    for ((p = PORT_BASE; p < PORT_BASE + 100; p++)); do port_free "$p" && { port=$p; break; }; done
+    if [[ $port == "$PORT_BASE" ]]; then d_ok "port 127.0.0.1:$port is free for the control API"
+    elif [[ -n $port ]]; then d_ok "port $PORT_BASE is in use by another program; 'volent up' will use $port"
+    else d_warn "ports $PORT_BASE-$((PORT_BASE + 99)) are all in use; 'volent up' picks a free one above 49152"; fi
+  fi
+
+  # 12. Why the last start stopped, and the console's last complaint.
+  local last=""
+  if ((!running)) && [[ -s $LAST_ERROR ]]; then
+    err=$(head -n 1 -- "$LAST_ERROR")
+    if [[ $err != "$NO_IMAGE_ERR" ]]; then
+      last=$err
+      d_warn "the last start stopped with: ${err:0:300}"
+      explain_error "$err"
+      if [[ $err == *"host forwarding"* || $err == *"Address already in use"* || $err == *"Could not set up host"* ]] && ((fix)); then
+        D_PORT_BASE=$((PORT_BASE + 100 + RANDOM % 800))
+        d_fixed "the next start uses another port range (from $D_PORT_BASE)"
+      fi
+      line=$(cat -- "$STATE/serial.log.1" "$STATE/serial.log" 2>/dev/null | sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g' \
+             | grep -aiE 'panic|error|fail|refus|denied' | tail -n 1 | tr -d '\r' | cut -c1-200 || true)
+      [[ -n $line ]] && d_note "last console complaint: $line"
+    fi
+  fi
+
+  # Changes that need your password: offered once, in a terminal, never silently.
+  ((lock)) && exec 9>&-
+  if ((fix && (${#pkgs[@]} + ${#priv[@]}) > 0)); then
+    [[ $mode == auto ]] && pkgs=()   # 'volent up' has just offered these itself
+    if ((${#pkgs[@]} + ${#priv[@]} > 0)); then
+      if ((tty)) && [[ -z ${VOLENT_NO_INSTALL:-} ]]; then
+        doctor_offer "${pkgs[*]}" "${priv[@]}" || true
+      elif [[ $mode != auto ]]; then
+        attention_notify "${D_FIRST:-VOLENT needs a change that asks for your password}"
+      fi
+    fi
+  fi
+
+  printf '\n'
+  if ((D_FAIL == 0)); then
+    if ((D_FIXED)); then say "all checks pass ($D_FIXED fixed)."; else say "all checks pass."; fi
+    if [[ -n $last && $mode != auto ]]; then
+      say "the last start still failed (see ! above). Try again: volent up   · if it fails again: volent report"
+    elif [[ -z $last ]]; then
+      rm -f -- "$ATTENTION"
+      ((running || DOCTOR_UP)) || [[ $mode == auto ]] || say "start it with: volent up   (or click the VOLENT icon in the bar)"
+    fi
+    return 0
+  fi
+  if ((D_FAIL == 1)); then say "1 problem: $D_FIRST"; else say "$D_FAIL problems; the first: $D_FIRST"; fi
+  ((fix)) || say "volent doctor --fix fixes what it can for you."
+  say "stuck? volent report  (opens a prefilled GitHub issue you can review; nothing is sent)"
+  return 1
+}
+
+# One question for everything that needs your password, then do it.
+doctor_offer() { # doctor_offer "<packages>" [kvm] [chown:DIR]...
+  local plist=$1 item ans did=0 me
+  shift
+  me=$(id -un)
+  printf '\n  These changes need your password:\n'
+  [[ -n $plist ]] && printf '    - add the Arch packages %s (with Omarchy'"'"'s package helper)\n' "$plist"
+  for item in "$@"; do
+    case $item in
+      kvm) printf '    - add %s to the kvm group (then log out and back in once)\n' "$me" ;;
+      chown:*) printf '    - make %s yours again\n' "${item#chown:}" ;;
+    esac
+  done
+  read -r -p "  Do this now? [Y/n] " ans || return 1
+  [[ -z $ans || $ans == [yY]* ]] || { say "nothing changed"; return 1; }
+  if [[ -n $plist ]]; then
+    # shellcheck disable=SC2086  # a list of package names
+    if command -v omarchy-pkg-add >/dev/null 2>&1 && omarchy-pkg-add $plist; then
+      hash -r; did=1; d_fixed "added $plist"
+    else
+      say "the package install did not finish; install $plist yourself, then: volent up"
+    fi
+  fi
+  for item in "$@"; do
+    case $item in
+      kvm)
+        if command -v pkexec >/dev/null 2>&1 && pkexec usermod -aG kvm "$me"; then
+          did=1; d_fixed "added $me to the kvm group: log out and back in once, then click the VOLENT icon"
+        else say "could not add you to the kvm group; as root: usermod -aG kvm $me"; fi ;;
+      chown:*)
+        if command -v pkexec >/dev/null 2>&1 && pkexec chown -R "$me:" "${item#chown:}"; then
+          did=1; d_fixed "${item#chown:} is yours again"
+        else say "could not change it; as root: chown -R $me: ${item#chown:}"; fi ;;
+    esac
+  done
+  ((did))
+}
+
+set_attention() { mkdir -p -- "$STATE_ROOT" 2>/dev/null && printf '%s\n' "${1:0:200}" >"$ATTENTION" 2>/dev/null || true; }
+
+# No terminal to ask in: a notification whose button opens one running the fix.
+attention_notify() { # attention_notify <why>
+  graphical && command -v notify-send >/dev/null 2>&1 || return 0
+  local self
+  self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  if notify-send --help 2>&1 | grep -q -- '--action' \
+     && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    setsid -f bash -c '
+      a=$(notify-send -a VOLENT --action=fix="Fix it" "VOLENT needs attention" "$1" 2>/dev/null) || exit 0
+      [ "$a" = fix ] && exec omarchy-launch-floating-terminal-with-presentation "$2"
+    ' volent-notify "$1" "'$self' doctor --fix --up" </dev/null >/dev/null 2>&1 9>&-
+  else
+    notify-send -a VOLENT "VOLENT needs attention" "$1. Click the VOLENT icon in the bar to fix it." 2>/dev/null 9>&- || true
+  fi
+}
+
+cmd_doctor() {
+  local fix=0 up=0
+  while (($#)); do
+    case $1 in
+      --fix) fix=1; shift ;;
+      --up) up=1; DOCTOR_UP=1; shift ;;
+      *) die "doctor: unknown option $1" ;;
+    esac
+  done
+  if ((!fix)); then doctor_run check; return; fi
+  if doctor_run fix; then
+    ((up)) && ! node_pid >/dev/null && { printf '\n'; cmd_up; }
+    return 0
+  fi
+  # Something was fixed: look again, so what is left is what you see.
+  if ((D_FIXED)); then
+    printf '\nvolent: checking again...\n\n'
+    doctor_run check && { ((up)) && ! node_pid >/dev/null && { printf '\n'; cmd_up; }; return 0; }
+  fi
+  return 1
+}
+
+urlenc() {
+  local LC_ALL=C s=$1 i c out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in
+      [A-Za-z0-9.~_-]) out+=$c ;;
+      *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# Get help: the troubleshooting guide, and a GitHub issue filled in with what
+# 'volent doctor' sees (home folder, user and host names taken out). It opens in
+# your browser for you to read, change or drop. Nothing is sent from here.
+cmd_report() {
+  local out title body url ver os qv cpu host me
+  say "checking this machine (volent doctor)..."
+  out=$(doctor_run check 2>&1 || true)
+  me=$(id -un); host=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)
+  out=${out//"$HOME"/\~}
+  [[ $me =~ ^[a-z_][a-z0-9_-]*$ ]] && out=$(sed -E "s/(^|[^A-Za-z0-9_-])$me([^A-Za-z0-9_-]|\$)/\1<user>\2/g" <<<"$out")
+  [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && out=${out//"$host"/<host>}
+  ver=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$SELF_DIR/../manifest.json" 2>/dev/null | head -n 1)
+  os=$(omarchy-version 2>/dev/null || true)
+  qv=$(qemu-system-x86_64 --version 2>/dev/null | head -n 1 | sed 's/.*version //' || true)
+  cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
+  title=$(grep -m1 '✗' <<<"$out" | sed 's/^ *✗ //' | cut -c1-90 || true)
+  title="Help: ${title:-VOLENT does not start}"
+  # shellcheck disable=SC2016  # literal backticks for the issue's code block
+  body=$(printf '**What happened?**\n<!-- What did you click or run, and what did you expect? -->\n\n\n**volent doctor** (please check there is nothing here you would rather keep private)\n```\n%s\n```\n\nplugin %s · Omarchy %s · kernel %s · QEMU %s · %s\n' \
+    "${out:0:5000}" "${ver:-?}" "${os:-?}" "$(uname -r)" "${qv:-none}" "${cpu:-?}")
+  url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc "$body")"
+  printf '%s\n\n' "$out"
+  say "opening the troubleshooting guide and a prefilled GitHub issue."
+  say "nothing is sent: read the issue, change or delete anything, and press Submit only if you want to."
+  open_url "$HELP_URL"
+  open_url "$url"
+}
+
 fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
   local t=$1
   if ((t >= 3600)); then printf '%dh %02dm' $((t / 3600)) $((t % 3600 / 60))
@@ -945,7 +1525,7 @@ fmt_secs() { # fmt_secs <seconds> -> "2h 05m", "3m 10s", "42s"
 }
 
 usage() {
-  sed -n '2,11s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+  sed -n '2,14s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 main() {
@@ -962,7 +1542,10 @@ main() {
     link) cmd_link "$@" ;;
     unlink) cmd_unlink "$@" ;;
     agent) cmd_agent "$@" ;;
-    help | -h | --help) usage ;;
+    doctor) cmd_doctor "$@" ;;
+    report) cmd_report "$@" ;;
+    help) usage; printf '\n'; doctor_run check || true ;;
+    -h | --help) usage ;;
     *) usage >&2; exit 2 ;;
   esac
 }
