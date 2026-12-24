@@ -11,7 +11,7 @@
 #   volent link                    see and control this volary from your free account
 #   volent unlink                  stop connecting this machine to your account
 #   volent doctor [--fix]          check what could stop it starting; --fix repairs it
-#   volent report                  open a prefilled GitHub issue to review (sends nothing)
+#   volent report                  show what doctor sees, then a GitHub issue to review (sends nothing)
 #
 # Runs as you. The only system changes it makes are adding QEMU and UEFI firmware
 # when they are missing, and (from 'volent doctor --fix') adding you to the kvm
@@ -837,9 +837,11 @@ control_url_ok() {
   [[ $CONTROL_URL =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ || $CONTROL_URL =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]]
 }
 
-cpost() { # cpost <path> <json-file> <out-file> [token] -> HTTP status
+cpost() { # cpost <path> <json-file> <out-file> [header-file] -> HTTP status
+  # The token is read by curl from a mode-600 file, never put in its arguments
+  # (which any local user can read in /proc).
   local auth=()
-  [[ -n ${4:-} ]] && auth=(-H "authorization: Bearer $4")
+  [[ -n ${4:-} ]] && auth=(-H @"$4")
   curl -sS -o "$3" -w '%{http_code}' --max-time "${CPOST_TIMEOUT:-40}" --max-filesize 4194304 \
     --proto '=https,http' -H 'content-type: application/json' "${auth[@]}" \
     --data-binary @"$2" "$CONTROL_URL$1" 2>/dev/null || echo 000
@@ -1013,12 +1015,12 @@ cmd_agent() {
   fi
   [[ -s ${LINK_FILE}.url ]] && CONTROL_URL=$(<"${LINK_FILE}.url")
   control_url_ok || die "bad control URL in ${LINK_FILE}.url"
-  local token t code n i back=5
-  token=$(<"$LINK_FILE")
+  local t code n i back=5
   t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  (umask 077 && printf 'authorization: Bearer %s\n' "$(<"$LINK_FILE")" >"$t/auth")
   while :; do
     agent_report "$t/report"
-    code=$(cpost /api/machine/poll "$t/report" "$t/poll" "$token")
+    code=$(cpost /api/machine/poll "$t/report" "$t/poll" "$t/auth")
     case $code in
       200)
         back=5
@@ -1027,7 +1029,7 @@ cmd_agent() {
           jq ".jobs[$i]" "$t/poll" >"$t/job"
           agent_job "$t/job" "$t/reply" || jq -n '{ok: false, detail: "the job failed"}' >"$t/reply"
           jq --arg id "$(jq -r .id "$t/job")" '. + {id: $id}' "$t/reply" >"$t/reply.id"
-          CPOST_TIMEOUT=20 cpost /api/machine/reply "$t/reply.id" "$t/r" "$token" >/dev/null
+          CPOST_TIMEOUT=20 cpost /api/machine/reply "$t/reply.id" "$t/r" "$t/auth" >/dev/null
           rm -f "$t/job".*
         done ;;
       401)
@@ -1231,7 +1233,8 @@ doctor_run() { # doctor_run check|fix|auto [image-arg]
       d_warn "another 'volent up' or 'volent down' is running (pid $pid)" "wait for it to finish, or close the terminal running it"
     else
       busy=1
-      d_bad "the start/stop lock is held by pid $pid (${cmd:0:120})" "Fix: end that program (kill $pid), then: volent up"
+      # Only the program's name: its full command line may hold someone else's secrets.
+      d_bad "the start/stop lock is held by pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo unknown))" "Fix: end that program (kill $pid), then: volent up"
     fi
   done
   if ((fix && !busy)); then
@@ -1394,7 +1397,7 @@ doctor_run() { # doctor_run check|fix|auto [image-arg]
   fi
   if ((D_FAIL == 1)); then say "1 problem: $D_FIRST"; else say "$D_FAIL problems; the first: $D_FIRST"; fi
   ((fix)) || say "volent doctor --fix fixes what it can for you."
-  say "stuck? volent report  (opens a prefilled GitHub issue you can review; nothing is sent)"
+  say "stuck? volent report  (shows what doctor sees, then a GitHub issue you review; nothing is sent)"
   return 1
 }
 
@@ -1489,11 +1492,12 @@ urlenc() {
   printf '%s' "$out"
 }
 
-# Get help: the troubleshooting guide, and a GitHub issue filled in with what
-# 'volent doctor' sees (home folder, user and host names taken out). It opens in
-# your browser for you to read, change or drop. Nothing is sent from here.
+# Get help: the troubleshooting guide, and a GitHub issue you fill in. What
+# 'volent doctor' sees (home folder, user and host names taken out) is shown
+# here and saved to a file first; it goes into the issue only if you say yes,
+# and even then only into your browser for you to read, change or drop.
 cmd_report() {
-  local out title body url ver os qv cpu host me
+  local out title body url ver os qv cpu host me file ans=""
   say "checking this machine (volent doctor)..."
   out=$(doctor_run check 2>&1 || true)
   me=$(id -un); host=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)
@@ -1509,9 +1513,19 @@ cmd_report() {
   # shellcheck disable=SC2016  # literal backticks for the issue's code block
   body=$(printf '**What happened?**\n<!-- What did you click or run, and what did you expect? -->\n\n\n**volent doctor** (please check there is nothing here you would rather keep private)\n```\n%s\n```\n\nplugin %s · Omarchy %s · kernel %s · QEMU %s · %s\n' \
     "${out:0:5000}" "${ver:-?}" "${os:-?}" "$(uname -r)" "${qv:-none}" "${cpu:-?}")
-  url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc "$body")"
-  printf '%s\n\n' "$out"
-  say "opening the troubleshooting guide and a prefilled GitHub issue."
+  file="${STATE%/*}/report.md"
+  mkdir -p "${file%/*}" && (umask 077 && printf '%s\n' "$body" >"$file")
+  printf '%s\n\n' "$body"
+  say "this is what would go into the issue; it is also saved in $file"
+  if [[ -t 0 ]]; then
+    read -r -p "volent: put it in a GitHub issue for you to review in your browser? [y/N] " ans || ans=""
+  fi
+  if [[ $ans == [yY]* ]]; then
+    url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc "$body")"
+  else
+    url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc $'**What happened?**\n\n\n(paste what volent report showed, if you want to)\n')"
+    say "the issue opens without the doctor output; paste from $file only what you want to share."
+  fi
   say "nothing is sent: read the issue, change or delete anything, and press Submit only if you want to."
   open_url "$HELP_URL"
   open_url "$url"

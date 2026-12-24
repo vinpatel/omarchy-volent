@@ -77,7 +77,7 @@ vLLM, Ollama. A mock model is built in for tests that need no key.
 | `volent verify [--image PATH\|DIR]` | the verification step alone; boots nothing |
 | `volent request` | opens the contact form for getting the image |
 | `volent doctor [--fix]` | checks everything that can stop a start; `--fix` repairs it (see Troubleshooting) |
-| `volent report` | opens this README's troubleshooting section and a prefilled GitHub issue for you to review; sends nothing |
+| `volent report` | shows what `volent doctor` sees and saves it to a file, then opens this README's troubleshooting section and a GitHub issue; the doctor output goes into the issue only if you say yes; sends nothing |
 
 Before booting, `volent up` checks that the image manifest's ed25519 signature verifies
 against a public key pinned in `bin/volent` (never downloaded), and that the disk's sha256
@@ -178,11 +178,12 @@ and a click on it runs `volent doctor --fix` in a terminal.
 Things that need your password are never done silently: in a terminal you get one
 question; without one, a notification whose button opens a terminal running the fix.
 
-Still stuck? `volent report`, or right-click the icon while it is stopped. It opens this
-section and a [GitHub issue](https://github.com/vinpatel/omarchy-volent/issues/new) filled in
-with what `volent doctor` sees (your home folder, user and host names taken out). Read it,
-change anything, and submit it only if you want to. Nothing is sent by the plugin, and it
-has no telemetry or trackers.
+Still stuck? `volent report`, or right-click the icon while it is stopped. In a terminal it
+shows what `volent doctor` sees (your home folder, user and host names taken out) and saves
+it to `~/.local/state/volent/report.md`. Then it opens this section and a
+[GitHub issue](https://github.com/vinpatel/omarchy-volent/issues/new); the doctor output is
+put in the issue only if you answer yes. Read it, change anything, and submit it only if you
+want to. Nothing is sent by the plugin, and it has no telemetry or trackers.
 
 ## Remove
 

@@ -36,7 +36,7 @@ BarWidget {
   function onButton(buttonCode) {
     if (buttonCode === Qt.RightButton) {
       if (root.nodeState === "up" || root.nodeState === "starting") root.run("down")
-      else Util.execArgv([root.cli, "report"])
+      else root.run("report")
     } else if (buttonCode === Qt.MiddleButton) {
       root.run("logs -f")
     } else if (root.nodeState === "attention") {

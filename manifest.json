@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dev.volent.omarchy",
   "name": "VOLENT",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "Vin Patel",
   "description": "Let AI agents do real work without putting your files or accounts at risk. They work inside a sealed box and can't reach any site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a signed record you can check, and work picks up where it stopped after a crash.",
   "kinds": ["bar-widget"],

@@ -146,12 +146,21 @@ VOLENT_PREVIEW_URL=https://localhost:1 VOLENT_IMAGES_DIR=$T/empty $V doctor > t1
 [ $rc -ne 0 ] && has t10b.out "✗ cannot reach the image source to download the image" && has t10b.out "check your internet connection" \
   && ok "no image: a problem with its fix (exit $rc)" || { bad "no net, no image"; cat t10b.out; }
 
-echo "== 11 report: a prefilled issue URL, nothing personal, nothing sent"
-VOLENT_KVM_DEV=$T/kvm $V report > t11.out 2>&1
+echo "== 11 report: shown first, put in the issue only after a yes, nothing personal, nothing sent"
+VOLENT_KVM_DEV=$T/kvm $V report < /dev/null > t11.out 2>&1
 url=$(grep -o 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11.out | head -n 1)
-[ -n "$url" ] && has t11.out "omarchy-volent#troubleshooting" && has t11.out "nothing is sent" \
-  && ! grep -q -- "$(id -un)" <<<"${url#*title=}" && grep -q '%3Cuser%3E' <<<"$url" && grep -q 'title=Help%3A' <<<"$url" \
-  && ok "issue URL prefilled (${#url} chars), home and user name taken out" || { bad "report"; cat t11.out; }
+[ -n "$url" ] && has t11.out "omarchy-volent#troubleshooting" && has t11.out "nothing is sent" && has t11.out "volent doctor" \
+  && [ -s "$T/state/volent/report.md" ] && [ "$(stat -c %a "$T/state/volent/report.md")" = 600 ] \
+  && ! grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" && grep -q 'title=Help%3A' <<<"$url" \
+  && ok "no answer: doctor output shown and saved (600), not in the issue URL" || { bad "report, no answer"; cat t11.out; }
+(sleep 8; printf 'y\n') | script -qec "VOLENT_KVM_DEV=$T/kvm $V report" /dev/null > t11y.out 2>&1
+url=$(grep -ao 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11y.out | head -n 1 | tr -d '\r')
+[ -n "$url" ] && grep -q '%3Cuser%3E' <<<"$url" && ! grep -q -- "$(id -un)" <<<"${url#*title=}" && grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" \
+  && ok "yes: issue URL prefilled (${#url} chars), home and user name taken out" || { bad "report, yes"; cat t11y.out; }
+
+echo "== 12 the account connection keeps its token out of curl's arguments"
+! grep -n 'Bearer \$' "$V" | grep -v printf && grep -q -- '-H @"\$4"' "$V" \
+  && ok "bearer token only via a header file" || bad "token in argv"
 
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
