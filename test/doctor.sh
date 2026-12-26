@@ -2,7 +2,7 @@
 # Tests for `volent doctor` and the automatic fix on a failed `volent up`.
 #   test/doctor.sh WORKDIR DISTDIR
 # DISTDIR holds one signed volent-*.manifest, its .sig and its .qcow2, served
-# from a local HTTPS server as the "preview". Needs KVM for the boots. Uses
+# from a local HTTPS server as the public signed release. Needs KVM for the boots. Uses
 # ports 18944 and 47980-47999. Run it with an absolute script path.
 set -u
 T=${1:?work dir}; DIST=${2:?dist dir}
@@ -21,7 +21,10 @@ s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()' > srv.l
 SRV=$!
 BG=()
 trap 'kill $SRV "${BG[@]}" 2>/dev/null; $T/plugin/bin/volent down >/dev/null 2>&1' EXIT; sleep 1
+# VOLENT (Control) does not answer here, so every image comes from the public
+# signed release stand-in (the fallback), checked the same way.
 export CURL_CA_BUNDLE=$T/cert.pem VOLENT_PREVIEW_URL=https://localhost:18944 VOLENT_NO_BROWSER=1
+export VOLENT_CONTROL_URL=https://localhost:1 XDG_CONFIG_HOME=$T/config
 export VOLENT_IMAGES_DIR=$T/images XDG_STATE_HOME=$T/state VOLENT_PORT=47980
 export VOLENT_NO_LINK=1 VOLENT_NO_ACCOUNT=1
 V=$T/plugin/bin/volent
@@ -47,8 +50,9 @@ $V fetch --yes > t0f.out 2>&1 || { echo "setup: fetch failed"; tail -5 t0f.out; 
 $V doctor > t0.out 2>&1; rc=$?
 [ $rc -eq 0 ] && has t0.out "all checks pass" && has t0.out "signature and sha256 verify" && ! grep -q '✗' t0.out \
   && ok "doctor: all pass (exit 0)" || { bad "doctor on a good machine (exit $rc)"; cat t0.out; }
-$V help > t0h.out 2>&1 && has t0h.out "volent doctor [--fix]" && has t0h.out "volent report" && has t0h.out "all checks pass" \
-  && ok "help shows the commands and the doctor summary" || { bad "help"; cat t0h.out; }
+$V help > t0h.out 2>&1 && has t0h.out "volent doctor [--fix]" && has t0h.out "volent report" && ! has t0h.out "all checks pass" \
+  && $V help --local > t0l.out 2>&1 && has t0l.out "volent doctor [--fix]" \
+  && ok "help (and help --local) list doctor and report; help runs no checks" || { bad "help"; cat t0h.out; }
 
 echo "== 1 QEMU fails (another hypervisor holds VT-x): plain reason, needs attention, then a good start clears it"
 fake_qemu "failed to initialize kvm: Device or resource busy"
@@ -103,10 +107,10 @@ VOLENT_KVM_DEV=$T/kvm $V up < /dev/null > t5u.out 2>&1; rc=$?
   && ok "up stops before booting; needs attention (exit $rc)" || { bad "kvm up"; cat t5u.out; }
 rm -f $S/attention $S/last-error
 
-echo "== 6 a damaged preview image is downloaded again, then the node starts"
-Q=$(ls $T/images/preview/*.qcow2); chmod u+w "$Q"; printf 'X' | dd of="$Q" bs=1 seek=8192 conv=notrunc 2>/dev/null
+echo "== 6 a damaged downloaded image is downloaded again, then the node starts"
+Q=$(ls $T/images/volent/*.qcow2); chmod u+w "$Q"; printf 'X' | dd of="$Q" bs=1 seek=8192 conv=notrunc 2>/dev/null
 $V doctor > t6.out 2>&1; rc=$?
-[ $rc -ne 0 ] && has t6.out "downloaded preview is damaged" && ok "damage found (exit $rc)" || { bad "damage check"; cat t6.out; }
+[ $rc -ne 0 ] && has t6.out "downloaded image is damaged" && ok "damage found (exit $rc)" || { bad "damage check"; cat t6.out; }
 $V up < /dev/null > t6u.out 2>&1; rc=$?
 [ $rc -eq 0 ] && has t6u.out "downloaded and verified it again" && has t6u.out "healthy after" \
   && ok "up re-downloaded and booted ($(grep -o 'healthy after [0-9]*s' t6u.out))" || { bad "re-download"; tail -15 t6u.out; }
@@ -141,7 +145,7 @@ kill "${BG[-1]}" 2>/dev/null; sleep 0.3
 
 echo "== 10 no network"
 VOLENT_PREVIEW_URL=https://localhost:1 $V doctor > t10.out 2>&1; rc=$?
-[ $rc -eq 0 ] && has t10.out "! cannot reach the image source" && ok "image here: a warning only (exit $rc)" || { bad "no net, image"; cat t10.out; }
+[ $rc -eq 0 ] && has t10.out "! cannot reach VOLENT or the public signed release" && ok "image here: a warning only (exit $rc)" || { bad "no net, image"; cat t10.out; }
 VOLENT_PREVIEW_URL=https://localhost:1 VOLENT_IMAGES_DIR=$T/empty $V doctor > t10b.out 2>&1; rc=$?
 [ $rc -ne 0 ] && has t10b.out "✗ cannot reach the image source to download the image" && has t10b.out "check your internet connection" \
   && ok "no image: a problem with its fix (exit $rc)" || { bad "no net, no image"; cat t10b.out; }
@@ -159,7 +163,7 @@ url=$(grep -ao 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11
   && ok "yes: issue URL prefilled (${#url} chars), home and user name taken out" || { bad "report, yes"; cat t11y.out; }
 
 echo "== 12 the account connection keeps its token out of curl's arguments"
-! grep -n 'Bearer \$' "$V" | grep -v printf && grep -q -- '-H @"\$4"' "$V" \
+! grep -n 'Bearer \$' "$V" | grep -v 'printf\|<<<"\${TOKEN:+header = ' && grep -q -- '-H @"\$4"' "$V" \
   && ok "bearer token only via a header file" || bad "token in argv"
 
 echo "RESULT: $pass passed, $fail failed"

@@ -2,14 +2,13 @@
 
 VOLENT runs AI agents in a sealed VM where nothing leaves except to sites you allowed, risky steps wait for a person's OK, and every run ends with a signed record you can verify. Free on your own machine, no sign-up; hosted for teams from $29/month.
 
-This repo is the Omarchy plugin: a VOLENT icon in the bar that sets up, verifies and starts a volary (one VOLENT VM) on your machine under KVM, as your user.
+This repo is the Omarchy plugin: a VOLENT icon in the bar and the `volent` command. Run a volary (one VOLENT VM) on this machine under KVM, as your user, with no account; or sign in and see the volaries VOLENT hosts for you, with a count in the bar when a step waits for your OK.
 
-<!-- TODO: docs/demo.gif — terminal recording: volent up -> healthy -> status -> down (about 20 s) -->
-<!-- ![volent up, status and down in a terminal](docs/demo.gif) -->
+<!-- TODO: docs/demo.gif — bar click -> sign in -> status -> an approval (about 20 s) -->
 
 ## What you get
 
-- **A sealed VM on this machine.** Agents work inside it, and the only way out is a gate that refuses every site you haven't allowed.
+- **A sealed VM, on this machine or hosted.** Agents work inside it, and the only way out is a gate that refuses every site you haven't allowed.
 - **A person's OK before risky steps.** Actions you mark as risky, such as payments, wait until someone approves them.
 - **A signed record of every run.** Each run ends with a record anyone can verify offline. The image itself is signature-checked before every start.
 
@@ -19,17 +18,22 @@ This repo is the Omarchy plugin: a VOLENT icon in the bar that sets up, verifies
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
 ```
 
-Then click the VOLENT icon in the bar. The first click:
+Then click the VOLENT icon in the bar. The first time it asks how you want it:
 
-1. adds QEMU and UEFI firmware if this machine lacks them (Omarchy asks for your password once);
-2. adds the `volent` command to `~/.local/bin`;
-3. downloads the public preview image, checks its signature and hash, starts it, and waits until it is healthy.
+- **On this computer** (free, no account): it adds QEMU and UEFI firmware if this machine
+  lacks them (Omarchy asks for your password once), adds the `volent` command to
+  `~/.local/bin`, gets the image, checks its signature and hash, starts it, and waits until
+  it is healthy. See [On this computer](#on-this-computer).
+- **Hosted** (from $29/month): a terminal shows a code and opens your browser; create your
+  account (or log in), check the code, press Sign in. Nothing is installed on this computer
+  and nothing runs in the background. Sizes and prices: `volent hosted`.
 
-Right-click stops it; middle-click follows its console log. From a terminal: `volent up`, `volent status`, `volent down`.
-If something stops it, the icon shows **needs attention**: click it and VOLENT fixes what it can (see [Troubleshooting](#troubleshooting)).
+After that, a click opens the VOLENT menu: status, open VOLENT, approvals waiting, agent steps,
+and the volary on this computer. If a start on this computer fails, the icon shows
+**needs attention**: click it and VOLENT fixes what it can (see [Troubleshooting](#troubleshooting)).
 
 Learn more at [volent.dev](https://volent.dev). Proof: every run is signed; see [volent.dev](https://volent.dev/benchmarks/).
-Hosted for teams: [volent.dev/pricing](https://volent.dev/pricing/). On a Mac or another Linux, use [volent-cli](https://github.com/vinpatel/volent-cli).
+On a Mac or another Linux, use [volent-cli](https://github.com/vinpatel/volent-cli).
 
 ## What happens when an agent misbehaves
 
@@ -69,13 +73,36 @@ vLLM, Ollama. A mock model is built in for tests that need no key.
 
 | command | what it does |
 |---|---|
-| `volent fetch [--yes]` | downloads the public preview image, verifies it, keeps it in `~/.local/share/volent/images/preview` |
-| `volent up [--image PATH\|DIR]` | verifies the image, boots it under QEMU/KVM as you, waits until the volary reports healthy, prints where its control API is |
-| `volent status [--short]` | whether a volary is running, its port, and its health document |
-| `volent logs [-f] [-n N]` | the volary's serial console |
+| `volent login` | sign in (hosted volaries from $29/month): shows a code, opens your browser, waits for you to approve it |
+| `volent status [--json]` | your account, your volaries, and how many steps wait for your OK |
+| `volent use NAME` | pick the volary the other commands use |
+| `volent approvals [--all]` | what is waiting for your OK (decide in the browser: `volent open approvals`) |
+| `volent logs [AGENT] [-n N]` | an agent's recent steps |
+| `volent open [approvals]` | open VOLENT in your browser |
+| `volent menu` | the bar menu |
+| `volent logout` | revoke this computer's sign-in and forget it |
+| `volent hosted` | sizes and prices of hosted volaries (from $29/month); opens the page, sends nothing |
+
+The sign-in is a token in `~/.config/volent/token` (mode 600), shared with the `volent`
+command for macOS, Windows and other Linux. It expires, you can revoke it under Settings in
+VOLENT, and it is only ever sent to the address it was issued by, over HTTPS. It is never
+printed and never put in a program's arguments. `VOLENT_CONTROL_URL` points the command at
+another VOLENT address (https only; `http://localhost` for development).
+
+## On this computer
+
+Free, no account needed. `volent help --local` lists the commands:
+
+| command | what it does |
+|---|---|
+| `volent up [--image PATH\|DIR]` | verifies the image, boots it under QEMU/KVM as you, waits until it reports healthy |
+| `volent fetch [--yes]` | gets the current image (from VOLENT, or the public signed release) and verifies it before keeping it |
+| `volent status --local` | whether the volary here is running, its port, and its health |
+| `volent logs --local [-f] [-n N]` | its serial console |
 | `volent down` | stops it and deletes its scratch disk and credential |
 | `volent verify [--image PATH\|DIR]` | the verification step alone; boots nothing |
 | `volent request` | opens the contact form for getting the image |
+| `volent link` / `volent unlink` | show this machine's volary in your VOLENT account, or stop (optional) |
 | `volent doctor [--fix]` | checks everything that can stop a start; `--fix` repairs it (see Troubleshooting) |
 | `volent report` | shows what `volent doctor` sees and saves it to a file, then opens this README's troubleshooting section and a GitHub issue; the doctor output goes into the issue only if you say yes; sends nothing |
 
@@ -89,34 +116,26 @@ throwaway overlay with a new random API credential, and the control API is forwa
 curl -H @"$HOME/.local/state/volent/node/auth-header" http://127.0.0.1:47800/v1/system/health
 ```
 
-## Getting the image
+**The image** comes from VOLENT (`volent fetch`, or `volent up` in a terminal when there is
+none yet). When VOLENT has no image to offer (or does not answer), the same command asks the
+public signed release on this repo instead, the same source the `volent` command for macOS
+and other Linux falls back to. Neither source is trusted until the image checks out:
 
-**The public preview.** In a terminal, `volent up` (and the bar icon) downloads it when no image is here yet; `volent fetch`
-gets it on its own. The preview is the 1.0.0 image signed with development keys (see Limits), so treat it
-as a local trial, not a production trust anchor. It is about 130 MB. `VOLENT_NO_FETCH=1` stops `up` from
-downloading it, and `volent fetch` on its own asks first (`--yes` skips the question in scripts).
-
-Nothing downloaded is trusted until it checks out:
-
-- The manifest's ed25519 signature must verify against the key pinned in `bin/volent`, before any
-  field of it is read.
+- The manifest's ed25519 signature must verify against the pinned key before any field of it is read.
 - The disk must hash to the sha256 in that signed manifest.
-- The label (`channel`, `sb_key_provenance`) is read from the signed text and shown before the
-  download and on every `up`.
-- A preview older than one this machine has already had is refused, so a stale mirror cannot roll it
-  back. `VOLENT_ALLOW_OLDER=1` overrides this on purpose.
-- Downloads are HTTPS only. A failed or refused download leaves the previous preview in place.
+- An image older than one this machine already had is refused (`VOLENT_ALLOW_OLDER=1` overrides).
+- HTTPS only; when you are signed in, the sign-in goes to VOLENT and never to the file store it
+  redirects to, nor to the public release. A failed or refused download leaves the previous image in place.
+- An image signed with development keys is labelled **PREVIEW, dev-signed** every time it is
+  fetched, verified or started; it is never presented as a production image.
 
-**A production image** comes after sign-up at <https://app.volent.dev/signup> and a short call.
-Put the three files you receive in `~/.local/share/volent/images/`, or anywhere and pass `--image DIR`:
-
-    volent-<version>-x86_64.qcow2        (or .raw)
-    volent-<version>-x86_64.manifest
-    volent-<version>-x86_64.manifest.sig
+Linking is optional: `volent link` shows this machine's volary in your account (with a
+sign-in, no second code). The connection runs in the background of your login session and
+only ever dials out; `volent up` starts it again after a new login.
 
 ## Limits
 
-- **x86_64 Linux with KVM only.** `/dev/kvm` must be usable by your user. No ARM, no macOS
+- **On this computer: x86_64 Linux with KVM only.** `/dev/kvm` must be usable by your user. No ARM, no macOS
   or Windows hosts.
 - **No GPU** passthrough.
 - **No clustering.** One volary per machine; there is no multi-host scheduler.
@@ -126,37 +145,24 @@ Put the three files you receive in `~/.local/share/volent/images/`, or anywhere 
 
 ## Install
 
-On Omarchy, one command:
-
 ```sh
 omarchy plugin add https://github.com/vinpatel/omarchy-volent --enable
 ```
 
-A VOLENT icon appears in the bar:
-
 | click | what happens |
 |---|---|
-| left | starts a node (first time: sets everything up, see Quick start), or shows its status; when it needs attention, fixes it |
-| right | stops the node; when none is running, opens help (troubleshooting and a prefilled issue to review) |
-| middle | follows the node's console log |
+| left | the VOLENT menu (the first time: on this computer, or sign in for hosted); when the volary on this computer needs attention, fixes it |
+| middle | the current volary's recent agent steps; signed out, the console log of the volary on this computer |
+| right | open VOLENT in the browser; when this computer needs attention, opens help (troubleshooting and a prefilled issue to review) |
 
 The first time it runs in a terminal, `volent` adds itself to `~/.local/bin` so you can type
-`volent` anywhere (never over an existing file; `VOLENT_NO_LINK=1` turns this off).
-
-It needs KVM and QEMU. If QEMU or its UEFI firmware is missing, `volent up` adds the Arch
-packages `qemu-base` and `edk2-ovmf` with Omarchy's own package helper, which asks for your
-password. Outside a terminal, or with `VOLENT_NO_INSTALL=1`, it prints what to install instead. It also uses `openssl`,
-`curl` and coreutils, which Omarchy already has. Everything it writes lives under
-`~/.local/state/volent`.
-
-Optional settings: `VOLENT_IMAGES_DIR`, `VOLENT_PORT`, `VOLENT_MEM_MB` (default 2048),
-`VOLENT_CPUS` (default 2), `VOLENT_TIMEOUT` (seconds, default 180), `VOLENT_NO_BROWSER=1`,
-`VOLENT_NO_LINK=1` (no `~/.local/bin` link), `VOLENT_NO_FETCH=1`, `VOLENT_NO_INSTALL=1`,
-`VOLENT_PREVIEW_URL` (where `fetch` looks; the signature check does not depend on it).
+`volent` anywhere (never over an existing file; `VOLENT_NO_LINK=1` turns this off). It uses
+`curl` and `jq`, which Omarchy already has. Only "On this computer" adds packages
+(`qemu-base`, `edk2-ovmf`) and needs KVM.
 
 ## Troubleshooting
 
-Run `volent doctor` (or `volent help`). It checks, in order, everything that can stop a
+Run `volent doctor`. It checks, in order, everything that can stop a
 start, and prints ✓ or one line with the exact fix. `volent doctor --fix` repairs what it can.
 When `volent up` (or a click on the icon) fails, it runs the same checks by itself, fixes
 what is safe, and starts again; if that is not enough, the icon shows **needs attention**,
@@ -170,10 +176,10 @@ and a click on it runs `volent doctor --fix` in a terminal.
 | `/dev/kvm` usable by you | Missing: as above. Not usable: `volent doctor --fix` offers to add you to the `kvm` group (password); then log out and back in once. |
 | Disk space and folders | About 1 GB free is needed. A folder left owned by root (from running volent as root) is offered back to you (password). |
 | Leftovers of a crashed run | A stale pid file, scratch disk or console-log reader, a half-finished download: removed automatically. |
-| Image source reachable | Needed only for the first download. Check your connection, proxy or firewall; a failed download is retried. |
-| Image signature and sha256 | A damaged or half-downloaded preview is downloaded again and checked. An image you supplied yourself is never changed: get a fresh copy. |
+| Image source reachable | Needed only for the first download (VOLENT, or else the public signed release). Check your connection, proxy or firewall; a failed download is retried. |
+| Image signature and sha256 | A damaged or half-downloaded image is downloaded again and checked. An image you supplied yourself is never changed: get a fresh copy. |
 | Control port | If 47800 is taken, the next free port is used; if a whole range is taken, one above 49152. |
-| Why the last start stopped | The last error, in plain words (for example: another VM program such as VirtualBox holds the CPU's virtualization; not enough memory, try `VOLENT_MEM_MB=1024 volent up`), and the console's last complaint (`volent logs`). |
+| Why the last start stopped | The last error, in plain words (for example: another VM program such as VirtualBox holds the CPU's virtualization; not enough memory, try `VOLENT_MEM_MB=1024 volent up`), and the console's last complaint (`volent logs --local`). |
 
 Things that need your password are never done silently: in a terminal you get one
 question; without one, a notification whose button opens a terminal running the fix.
@@ -188,21 +194,19 @@ want to. Nothing is sent by the plugin, and it has no telemetry or trackers.
 ## Remove
 
 ```sh
-volent unlink        # only if you linked it to your account: stops the background connection
-volent down
+volent logout        # if you signed in
+volent unlink        # if you linked a volary on this computer
+volent down          # if one runs on this computer
 omarchy plugin remove dev.volent.omarchy
 rm -f ~/.local/bin/volent
 ```
-
-Images in `~/.local/share/volent/images/` are left alone; delete that folder to free the space.
 
 ## Licence
 
 MIT (see `LICENSE`) for this CLI and plugin. The Volent image is not part of this
 repository and is licensed separately.
 
-The image contains open-source software: the Linux kernel, GRUB, glibc, Erlang/OTP,
-Elixir, wasmtime and more. Every component's licence text is in
+The image contains open-source software: the Linux kernel, GRUB, glibc and more. Every component's licence text is in
 `volent-<version>-THIRD-PARTY-NOTICES.txt`, and the corresponding source (with the
 patches applied and the kernel configuration used) is in `volent-<version>-sources.tar`.
 Both are published next to the image in the same release.

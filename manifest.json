@@ -2,16 +2,16 @@
   "schemaVersion": 1,
   "id": "dev.volent.omarchy",
   "name": "VOLENT",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "author": "Vin Patel",
-  "description": "Let AI agents do real work without putting your files or accounts at risk. They work inside a sealed box and can't reach any site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a signed record you can check, and work picks up where it stopped after a crash.",
+  "description": "Let AI agents do real work without putting your files or accounts at risk. They work inside a sealed box and can't reach any site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a signed record you can check, and work picks up where it stopped after a crash. Free on your own machine, no account; hosted from $29/month.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "VOLENT",
-    "description": "Shows whether VOLENT is running. Click to start it (the first click sets everything up), right-click to stop it, middle-click for the console log.",
+    "description": "Shows your VOLENT volaries and how many steps are waiting for your OK. Click for the menu (the first time: run it on this computer, or sign in for hosted), middle-click for recent agent steps, right-click to open VOLENT in the browser.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"
