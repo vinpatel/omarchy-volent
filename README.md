@@ -1,8 +1,10 @@
 # VOLENT
 
-VOLENT runs AI agents in a sealed VM where nothing leaves except to sites you allowed, risky steps wait for a person's OK, and every run ends with a signed record you can verify. Free on your own machine, no sign-up; hosted for teams from $29/month.
+Your AI agents in the bar: see which volaries are running, with a count when a payment or other risky step is waiting for your OK. Run one free on this computer with no account, or sign in for hosted from $29/month.
 
-This repo is the Omarchy plugin: a VOLENT icon in the bar and the `volent` command. Run a volary (one VOLENT VM) on this machine under KVM, as your user, with no account; or sign in and see the volaries VOLENT hosts for you, with a count in the bar when a step waits for your OK.
+![VOLENT in the Omarchy bar: the shield with a count of steps waiting for your OK, its tooltip, and `volent status` / `volent approvals` in a floating terminal](preview.png)
+
+This repo is the Omarchy plugin: a VOLENT icon in the bar and the `volent` command. Run a volary on this computer under KVM, as your user, with no account; or sign in and see the volaries VOLENT hosts for you. Click the icon for the menu, middle-click for recent agent steps, right-click to open VOLENT in the browser.
 
 <!-- TODO: docs/demo.gif — bar click -> sign in -> status -> an approval (about 20 s) -->
 

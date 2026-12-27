@@ -4,7 +4,7 @@
   "name": "VOLENT",
   "version": "0.3.0",
   "author": "Vin Patel",
-  "description": "Let AI agents do real work without putting your files or accounts at risk. They work inside a sealed box and can't reach any site you haven't allowed. Risky steps like payments wait for your OK, every run leaves a signed record you can check, and work picks up where it stopped after a crash. Free on your own machine, no account; hosted from $29/month.",
+  "description": "Your AI agents in the bar: see which volaries are running, with a count when a payment or other risky step is waiting for your OK. Run one free on this computer with no account, or sign in for hosted from $29/month.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
