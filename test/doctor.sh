@@ -155,8 +155,14 @@ VOLENT_KVM_DEV=$T/kvm $V report < /dev/null > t11.out 2>&1
 url=$(grep -o 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11.out | head -n 1)
 [ -n "$url" ] && has t11.out "omarchy-volent#troubleshooting" && has t11.out "nothing is sent" && has t11.out "volent doctor" \
   && [ -s "$T/state/volent/report.md" ] && [ "$(stat -c %a "$T/state/volent/report.md")" = 600 ] \
-  && ! grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" && grep -q 'title=Help%3A' <<<"$url" \
-  && ok "no answer: doctor output shown and saved (600), not in the issue URL" || { bad "report, no answer"; cat t11.out; }
+  && ! grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" && grep -q 'title=Help%3A%20VOLENT%20does%20not%20start' <<<"$url" \
+  && ! grep -q -- "$T/kvm" <<<"${url#*title=}" \
+  && ok "no answer: doctor output shown and saved (600), not in the issue URL; static title" || { bad "report, no answer"; cat t11.out; }
+(sleep 8; printf 'n\n') | script -qec "VOLENT_KVM_DEV=$T/kvm $V report" /dev/null > t11n.out 2>&1
+url=$(grep -ao 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11n.out | head -n 1 | tr -d '\r')
+[ -n "$url" ] && grep -q 'title=Help%3A%20VOLENT%20does%20not%20start' <<<"$url" \
+  && ! grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" && ! grep -q -- "$T/kvm" <<<"${url%%&*}" \
+  && ok "declined: static title, doctor output kept out of the issue URL" || { bad "report, declined"; cat t11n.out; }
 (sleep 8; printf 'y\n') | script -qec "VOLENT_KVM_DEV=$T/kvm $V report" /dev/null > t11y.out 2>&1
 url=$(grep -ao 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11y.out | head -n 1 | tr -d '\r')
 [ -n "$url" ] && grep -q '%3Cuser%3E' <<<"$url" && ! grep -q -- "$(id -un)" <<<"${url#*title=}" && grep -q '%E2%9C%93\|%E2%9C%97' <<<"$url" \
@@ -165,6 +171,23 @@ url=$(grep -ao 'https://github.com/vinpatel/omarchy-volent/issues/new?[^ ]*' t11
 echo "== 12 the account connection keeps its token out of curl's arguments"
 ! grep -n 'Bearer \$' "$V" | grep -v 'printf\|<<<"\${TOKEN:+header = ' && grep -q -- '-H @"\$4"' "$V" \
   && ok "bearer token only via a header file" || bad "token in argv"
+grep -q 'vcurl() { curl -q --tlsv1.2' "$V" && ! grep -nE '^[[:space:]]*curl ' "$V" \
+  && ok "every plugin curl call goes through vcurl (-q first, TLS 1.2)" || bad "curl wrapper"
+
+echo "== 13 recursive ownership repair is refused outside dedicated VOLENT folders"
+mkdir -p "$T/not-volent" "$T/state/volent"
+chmod 555 "$T/not-volent"
+VOLENT_IMAGES_DIR=$T/not-volent $V doctor > t13.out 2>&1 || true
+has t13.out "not a dedicated VOLENT folder" && ! grep -q "chown -RP .* $T/not-volent" t13.out \
+  && ok "unrelated images folder: repair refused" || { bad "unrelated chown"; grep -i 'folder\|chown\|writable' t13.out; }
+chmod 755 "$T/not-volent"
+chmod 555 "$T/state/volent"
+$V doctor > t13b.out 2>&1 || true
+has t13b.out "chown -RP" && has t13b.out "$T/state/volent" \
+  && ok "dedicated state folder: repair still offered" || { bad "dedicated chown"; grep -i 'folder\|chown\|writable\|state' t13b.out; }
+chmod 755 "$T/state/volent"
+VOLENT_IMAGES_DIR=$HOME $V doctor > t13c.out 2>&1 || true
+! grep -q "chown -RP .* $HOME" t13c.out && ok "HOME is never offered for recursive chown" || { bad "HOME chown"; grep chown t13c.out; }
 
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

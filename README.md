@@ -176,7 +176,7 @@ and a click on it runs `volent doctor --fix` in a terminal.
 | QEMU and UEFI firmware | Missing on a fresh Omarchy. `volent doctor --fix` offers to add the Arch packages `qemu-base` and `edk2-ovmf` (asks for your password). |
 | CPU virtualization | Turn on Intel VT-x or AMD-V (SVM) in the firmware (BIOS/UEFI) setup and reboot. Inside a VM, turn on nested virtualization. |
 | `/dev/kvm` usable by you | Missing: as above. Not usable: `volent doctor --fix` offers to add you to the `kvm` group (password); then log out and back in once. |
-| Disk space and folders | About 1 GB free is needed. A folder left owned by root (from running volent as root) is offered back to you (password). |
+| Disk space and folders | About 1 GB free is needed. A dedicated VOLENT folder left owned by root (from running volent as root) is offered back to you (password). Ownership of `$HOME`, `/`, or any other shared folder is never changed. |
 | Leftovers of a crashed run | A stale pid file, scratch disk or console-log reader, a half-finished download: removed automatically. |
 | Image source reachable | Needed only for the first download (VOLENT, or else the public signed release). Check your connection, proxy or firewall; a failed download is retried. |
 | Image signature and sha256 | A damaged or half-downloaded image is downloaded again and checked. An image you supplied yourself is never changed: get a fresh copy. |
@@ -190,8 +190,9 @@ Still stuck? `volent report`, or right-click the icon while it is stopped. In a 
 shows what `volent doctor` sees (your home folder, user and host names taken out) and saves
 it to `~/.local/state/volent/report.md`. Then it opens this section and a
 [GitHub issue](https://github.com/vinpatel/omarchy-volent/issues/new); the doctor output is
-put in the issue only if you answer yes. Read it, change anything, and submit it only if you
-want to. Nothing is sent by the plugin, and it has no telemetry or trackers.
+put in the issue only if you answer yes. If you decline, or there is no terminal, the issue
+opens with a generic title and without the doctor output. Read it, change anything, and
+submit it only if you want to. Nothing is sent by the plugin, and it has no telemetry or trackers.
 
 ## Remove
 

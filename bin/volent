@@ -107,6 +107,67 @@ cleanup_work() {
 trap cleanup_work EXIT
 work() { [[ -n $WORK ]] || WORK=$(mktemp -d "${TMPDIR:-/tmp}/volent.XXXXXX"); }
 
+# curl, without the user's default configuration. -q must be the first argument:
+# a ~/.curlrc can turn on tracing (which would record Authorization headers) or
+# weaken TLS and redirect behaviour. Certificate checks stay at curl's default (on).
+vcurl() { curl -q --tlsv1.2 "$@"; }
+
+# Mark a directory as VOLENT's own, once this user can write it.
+# Shared directories such as $HOME are never marked.
+mark_volent_dir() { # mark_volent_dir <dir>
+  local d=$1 canon
+  [[ -d $d && -w $d ]] || return 0
+  canon=$(realpath -e -- "$d" 2>/dev/null) || return 0
+  forbidden_chown_path "$canon" && return 0
+  [[ -f $canon/.volent-dir ]] && return 0
+  printf 'volent\n' >"$canon/.volent-dir" 2>/dev/null || true
+}
+
+# True when CANON is /, $HOME, an XDG root, or another shared directory that
+# recursive chown must never touch.
+forbidden_chown_path() { # forbidden_chown_path <canonical>
+  local c=$1 home xdg
+  home=$(realpath -e -- "$HOME" 2>/dev/null || printf '%s\n' "$HOME")
+  [[ $c == / || $c == "$home" ]] && return 0
+  [[ $c =~ ^/[^/]+$ ]] && return 0
+  for xdg in \
+    "${XDG_CONFIG_HOME:-$HOME/.config}" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}" \
+    "${XDG_STATE_HOME:-$HOME/.local/state}" \
+    "${XDG_CACHE_HOME:-$HOME/.cache}" \
+    "$HOME/.local" "$HOME/.config" "$HOME/.cache"
+  do
+    [[ -n $xdg ]] || continue
+    xdg=$(realpath -m -- "$xdg" 2>/dev/null || printf '%s\n' "$xdg")
+    [[ $c == "$xdg" ]] && return 0
+  done
+  case $c in
+    /home|/root|/tmp|/var|/var/tmp|/usr|/etc|/opt|/boot|/dev|/proc|/sys|/run|/mnt|/media|/srv|/bin|/sbin|/lib|/lib64)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Prints the canonical path when DIR is a dedicated VOLENT directory that may
+# be given to recursive root ownership repair. Refuses otherwise.
+dedicated_volent_dir() { # dedicated_volent_dir <dir> state|images
+  local dir=$1 kind=$2 canon expected marker=0
+  command -v realpath >/dev/null 2>&1 || return 1
+  [[ -d $dir ]] || return 1
+  canon=$(realpath -e -- "$dir" 2>/dev/null) || return 1
+  forbidden_chown_path "$canon" && return 1
+  [[ -f $canon/.volent-dir ]] && marker=1
+  if [[ $kind == state ]]; then
+    expected=$(realpath -m -- "${XDG_STATE_HOME:-$HOME/.local/state}/volent" 2>/dev/null) || return 1
+    [[ ${canon##*/} == volent ]] || return 1
+    [[ $canon == "$expected" || $marker == 1 ]] || return 1
+  else
+    expected=$(realpath -m -- "${XDG_DATA_HOME:-$HOME/.local/share}/volent/images" 2>/dev/null) || return 1
+    [[ $canon == "$expected" || $canon == */volent/images || $marker == 1 ]] || return 1
+  fi
+  printf '%s\n' "$canon"
+}
+
 # --- the running node --------------------------------------------------------
 
 # The PID is only believed if that process is QEMU running OUR overlay. A stale
@@ -124,7 +185,8 @@ node_pid() {
 # The answer comes from the guest, so it is capped: at most 64 KiB is kept.
 HEALTH_MAX_BYTES=65536
 health() { # health <port> <outfile> -> prints the HTTP status code
-  curl -sS -o "$2" -w '%{http_code}' --max-time 5 --max-filesize "$HEALTH_MAX_BYTES" \
+  vcurl -sS -o "$2" -w '%{http_code}' --max-time 5 --max-filesize "$HEALTH_MAX_BYTES" \
+    --proto '=http' --max-redirs 0 \
     -H @"$STATE/auth-header" "http://127.0.0.1:$1/v1/system/health" 2>/dev/null || true
   if [[ -f $2 ]]; then truncate -s "<$HEALTH_MAX_BYTES" -- "$2"; fi
 }
@@ -137,6 +199,7 @@ health() { # health <port> <outfile> -> prints the HTTP status code
 LOCK="${STATE%/*}/lock"
 take_lock() { # take_lock <wait-seconds>
   mkdir -p -- "${LOCK%/*}"
+  mark_volent_dir "${LOCK%/*}"
   exec 9>"$LOCK"
   flock -n 9 && return 0
   (($1 > 0)) || die "another 'volent up' or 'volent down' is running; try again when it finishes."
@@ -312,6 +375,7 @@ cmd_fetch() {
     *) api_fail "$code" ;;
   esac
   mkdir -p -- "$IMAGES_DIR"
+  mark_volent_dir "$IMAGES_DIR"
   INCOMING=$(mktemp -d "$IMAGES_DIR/.incoming.XXXXXX")
   if [[ $src == control ]]; then
     jq -j '.manifest // empty' "$WORK/api" | head -c 65536 >"$INCOMING/volent.manifest" || true
@@ -411,7 +475,8 @@ MSG
     [[ $CONTROL_URL == http://* ]] && proto='=http,https'
     local show=(-sS)
     [[ -t 2 ]] && show=(--progress-bar)
-    curl "${show[@]}" --fail --location --proto "$proto" --proto-redir '=https' --max-redirs 3 \
+    # --location without --location-trusted: a redirect never gets the sign-in.
+    vcurl "${show[@]}" --fail --location --proto "$proto" --proto-redir '=https' --max-redirs 3 \
       --connect-timeout 15 --retry 2 --max-filesize "$size" -A "$(user_agent)" \
       --config - -o "$INCOMING/$qcow" -- "$url" \
       <<<"${TOKEN:+header = \"authorization: Bearer $TOKEN\"}" \
@@ -443,7 +508,7 @@ MSG
 dl() { # dl <url> <out> <max-bytes> [progress]
   local show=(-sS)
   [[ ${4:-} == progress && -t 2 ]] && show=(--progress-bar)
-  curl "${show[@]}" --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  vcurl "${show[@]}" --fail --location --proto '=https' --proto-redir '=https' \
     --max-redirs 5 --connect-timeout 15 --retry 2 --max-filesize "$3" -A "$(user_agent)" -o "$2" -- "$1"
 }
 
@@ -684,6 +749,7 @@ up_once() {
   stop_log_keeper
   rm -rf -- "$STATE"
   mkdir -p -- "$STATE"
+  mark_volent_dir "$STATE_ROOT"
   chmod 700 -- "$STATE"
 
   # QEMU must read exactly the bytes that were verified, so the disk is copied
@@ -937,8 +1003,8 @@ cpost() { # cpost <path> <json-file> <out-file> [header-file] -> HTTP status
   # (which any local user can read in /proc).
   local auth=()
   [[ -n ${4:-} ]] && auth=(-H @"$4")
-  curl -sS -o "$3" -w '%{http_code}' --max-time "${CPOST_TIMEOUT:-40}" --max-filesize 4194304 \
-    --proto '=https,http' -H 'content-type: application/json' "${auth[@]}" \
+  vcurl -sS -o "$3" -w '%{http_code}' --max-time "${CPOST_TIMEOUT:-40}" --max-filesize 4194304 \
+    --proto '=https,http' --max-redirs 0 -H 'content-type: application/json' "${auth[@]}" \
     --data-binary @"$2" "$CONTROL_URL$1" 2>/dev/null || echo 000
 }
 
@@ -1086,7 +1152,8 @@ agent_job() { # agent_job <job-json-file> <reply-file>
       jq -r '.body_b64 // ""' "$1" | base64 -d >"$1.body" 2>/dev/null || : >"$1.body"
       local data=()
       [[ -s $1.body ]] && data=(--data-binary @"$1.body")
-      read -r status ctype < <(curl -sS -o "$1.out" -w '%{http_code} %{content_type}\n' --max-time 20 --max-filesize 2097152 \
+      read -r status ctype < <(vcurl -sS -o "$1.out" -w '%{http_code} %{content_type}\n' --max-time 20 --max-filesize 2097152 \
+        --proto '=http' --max-redirs 0 \
         -X "$method" -H @"$STATE/auth-header" "${hdrs[@]}" "${data[@]}" "http://127.0.0.1:$port$path" 2>/dev/null || echo "000 x")
       [[ -f $1.out ]] || : >"$1.out"
       jq -n --argjson s "${status:-0}" --arg c "${ctype:-}" --rawfile b <(base64 -w0 "$1.out") \
@@ -1182,10 +1249,10 @@ reach_source() { # reach_source -> 0 if an image source answers (REACHED), else 
   REACHED=""; REACH_ERR=""
   c=$( (hosted_control && printf '%s' "$CONTROL_URL") 2>/dev/null ) || c=""
   if [[ -n $c ]]; then
-    code=$(curl -sS -o /dev/null -w '%{http_code}' --proto '=https,http' --connect-timeout 6 --max-time 10 -- "$c/" 2>/dev/null || true)
+    code=$(vcurl -sS -o /dev/null -w '%{http_code}' --proto '=https,http' --max-redirs 0 --connect-timeout 6 --max-time 10 -- "$c/" 2>/dev/null || true)
     [[ $code =~ ^[1-5][0-9][0-9]$ ]] && { REACHED=${c#*://}; return 0; }
   fi
-  REACH_ERR=$(curl -sS --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  REACH_ERR=$(vcurl -sS --fail --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 6 --max-time 10 --max-filesize 1024 -o /dev/null -- "$PREVIEW_URL/PREVIEW" 2>&1 >/dev/null | head -n 1) \
     && { REACHED="the public signed release, ${PREVIEW_URL#https://}"; REACH_ERR=""; return 0; }
   REACH_ERR=${REACH_ERR:-no answer}
@@ -1295,21 +1362,34 @@ doctor_run() { # doctor_run check|fix|auto [image-arg]
     fi
   fi
 
-  # 7. Room and permission to write.
-  for d in "$STATE_ROOT" "$IMAGES_DIR"; do
+  # 7. Room and permission to write. Recursive root chown is offered only for a
+  # dedicated VOLENT folder, never for $HOME, /, or another shared directory.
+  for spec in "state:$STATE_ROOT" "images:$IMAGES_DIR"; do
+    kind=${spec%%:*}; d=${spec#*:}
     mkdir -p -- "$d" 2>/dev/null || true
+    mark_volent_dir "$d"
     if [[ ! -d $d || ! -w $d ]] || ! { : >"$d/.volent-write-test"; } 2>/dev/null; then
-      priv+=("chown:$d")
-      d_bad "$d is not writable by you (owner: $(stat -c %U -- "$(existing_dir "$d")" 2>/dev/null || echo '?'))" \
-            "Fix: as root: chown -R $me: $d   (volent doctor --fix offers it)"
+      if canon=$(dedicated_volent_dir "$d" "$kind"); then
+        priv+=("chown:$canon")
+        d_bad "$d is not writable by you (owner: $(stat -c %U -- "$(existing_dir "$d")" 2>/dev/null || echo '?'))" \
+              "Fix: as root: chown -RP $me: $canon   (volent doctor --fix offers it)"
+      else
+        d_bad "$d is not writable by you, and it is not a dedicated VOLENT folder" \
+              "Fix: use a dedicated VOLENT folder, or change ownership yourself; recursive repair is refused here"
+      fi
       continue
     fi
     rm -f -- "$d/.volent-write-test"
     t=$(find "$d" -maxdepth 3 ! -user "$(id -u)" -print -quit 2>/dev/null || true)
     if [[ -n $t ]]; then
-      priv+=("chown:$d")
-      d_bad "$t belongs to $(stat -c %U -- "$t" 2>/dev/null || echo another user) (was volent run as root?)" \
-            "Fix: as root: chown -R $me: $d   (volent doctor --fix offers it)"
+      if canon=$(dedicated_volent_dir "$d" "$kind"); then
+        priv+=("chown:$canon")
+        d_bad "$t belongs to $(stat -c %U -- "$t" 2>/dev/null || echo another user) (was volent run as root?)" \
+              "Fix: as root: chown -RP $me: $canon   (volent doctor --fix offers it)"
+      else
+        d_bad "$t belongs to another user, and $d is not a dedicated VOLENT folder" \
+              "Fix: change ownership yourself; recursive repair is refused here"
+      fi
     fi
   done
   kb=$(free_kb "$(existing_dir "$STATE_ROOT")"); t=$(free_kb "$(existing_dir "$IMAGES_DIR")")
@@ -1507,7 +1587,7 @@ doctor_run() { # doctor_run check|fix|auto [image-arg]
 
 # One question for everything that needs your password, then do it.
 doctor_offer() { # doctor_offer "<packages>" [kvm] [chown:DIR]...
-  local plist=$1 item ans did=0 me
+  local plist=$1 item ans did=0 me target kind canon state_canon
   shift
   me=$(id -un)
   printf '\n  These changes need your password:\n'
@@ -1515,7 +1595,7 @@ doctor_offer() { # doctor_offer "<packages>" [kvm] [chown:DIR]...
   for item in "$@"; do
     case $item in
       kvm) printf '    - add %s to the kvm group (then log out and back in once)\n' "$me" ;;
-      chown:*) printf '    - make %s yours again\n' "${item#chown:}" ;;
+      chown:*) printf '    - make %s yours again (dedicated VOLENT folder only)\n' "${item#chown:}" ;;
     esac
   done
   read -r -p "  Do this now? [Y/n] " ans || return 1
@@ -1535,9 +1615,15 @@ doctor_offer() { # doctor_offer "<packages>" [kvm] [chown:DIR]...
           did=1; d_fixed "added $me to the kvm group: log out and back in once, then click the VOLENT icon"
         else say "could not add you to the kvm group; as root: usermod -aG kvm $me"; fi ;;
       chown:*)
-        if command -v pkexec >/dev/null 2>&1 && pkexec chown -R "$me:" "${item#chown:}"; then
-          did=1; d_fixed "${item#chown:} is yours again"
-        else say "could not change it; as root: chown -R $me: ${item#chown:}"; fi ;;
+        target=${item#chown:}
+        kind=images
+        state_canon=$(realpath -e -- "$STATE_ROOT" 2>/dev/null || true)
+        [[ -n $state_canon && $target == "$state_canon" ]] && kind=state
+        if ! canon=$(dedicated_volent_dir "$target" "$kind"); then
+          say "refusing to change ownership of $target: it is not a dedicated VOLENT folder"
+        elif command -v pkexec >/dev/null 2>&1 && pkexec chown -RP "$me:" "$canon"; then
+          did=1; d_fixed "$canon is yours again"
+        else say "could not change it; as root: chown -RP $me: $canon"; fi ;;
     esac
   done
   ((did))
@@ -1612,8 +1698,9 @@ cmd_report() {
   os=$(omarchy-version 2>/dev/null || true)
   qv=$(qemu-system-x86_64 --version 2>/dev/null | head -n 1 | sed 's/.*version //' || true)
   cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
-  title=$(grep -m1 '✗' <<<"$out" | sed 's/^ *✗ //' | cut -c1-90 || true)
-  title="Help: ${title:-VOLENT does not start}"
+  # A diagnostic title can name a local path. It is used only after the user
+  # agrees to share the doctor output; otherwise the title stays static.
+  title="Help: VOLENT does not start"
   # shellcheck disable=SC2016  # literal backticks for the issue's code block
   body=$(printf '**What happened?**\n<!-- What did you click or run, and what did you expect? -->\n\n\n**volent doctor** (please check there is nothing here you would rather keep private)\n```\n%s\n```\n\nplugin %s · Omarchy %s · kernel %s · QEMU %s · %s\n' \
     "${out:0:5000}" "${ver:-?}" "${os:-?}" "$(uname -r)" "${qv:-none}" "${cpu:-?}")
@@ -1625,6 +1712,8 @@ cmd_report() {
     read -r -p "volent: put it in a GitHub issue for you to review in your browser? [y/N] " ans || ans=""
   fi
   if [[ $ans == [yY]* ]]; then
+    title=$(grep -m1 '✗' <<<"$out" | sed 's/^ *✗ //' | cut -c1-90 || true)
+    title="Help: ${title:-VOLENT does not start}"
     url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc "$body")"
   else
     url="$REPO_URL/issues/new?title=$(urlenc "$title")&body=$(urlenc $'**What happened?**\n\n\n(paste what volent report showed, if you want to)\n')"
@@ -1687,8 +1776,10 @@ api() {
   [[ $CONTROL_URL == http://* ]] && proto='=http'
   [[ -n ${3:-} ]] && data=(-H 'content-type: application/json' --data-binary @"$3")
   rm -f -- "$WORK/api"
-  code=$(curl -sS -o "$WORK/api" -w '%{http_code}' --max-time "${API_TIMEOUT:-20}" --max-filesize 4194304 \
-    --proto "$proto" -X "$1" -A "$(user_agent)" -H 'accept: application/json' "${data[@]}" --config - "$CONTROL_URL$2" 2>/dev/null \
+  # HTTPS (or local HTTP in tests) only; redirects are not followed, so the
+  # Authorization header cannot travel to another host.
+  code=$(vcurl -sS -o "$WORK/api" -w '%{http_code}' --max-time "${API_TIMEOUT:-20}" --max-filesize 4194304 \
+    --proto "$proto" --max-redirs 0 -X "$1" -A "$(user_agent)" -H 'accept: application/json' "${data[@]}" --config - "$CONTROL_URL$2" 2>/dev/null \
     <<<"${TOKEN:+header = \"authorization: Bearer $TOKEN\"}") || true
   [[ -f $WORK/api ]] || : >"$WORK/api"
   code=${code:0:3}
