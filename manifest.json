@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dev.volent.omarchy",
   "name": "VOLENT",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "Vin Patel",
   "description": "Your AI agents in the bar: see which volaries are running, with a count when a payment or other risky step is waiting for your OK. Run one free on this computer with no account, or sign in for hosted from $29/month.",
   "kinds": ["bar-widget"],

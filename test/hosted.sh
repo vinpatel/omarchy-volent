@@ -61,6 +61,16 @@ mode slow; $V status --json > /dev/null & P=$!; sleep 1
 ps -eo args | grep -v grep | grep -q "$TOKEN" && bad "token visible in ps" || ok "token absent from ps during a call"
 wait $P; mode ""
 
+echo "== 4b user curl config cannot trace the token or weaken TLS"
+printf 'trace-ascii %s/curl.trace\ninsecure\nlocation-trusted\n' "$T" > "$HOME/.curlrc"
+$V status --json > s4b.json && [ "$(jq -r .signed_in s4b.json)" = true ] \
+  && [ ! -e "$T/curl.trace" ] && ok "curlrc tracing ignored; signed-in status still works" || { bad "curlrc ignored"; cat s4b.json; ls -l "$T/curl.trace" 2>/dev/null; }
+unset CURL_CA_BUNDLE
+$V status --json > s4c.json 2>/dev/null
+[ "$(jq -r '.error // empty' s4c.json 2>/dev/null)" = unreachable ] && ok "TLS verification stays on even if curlrc says insecure" || { bad "tls verify"; cat s4c.json; }
+export CURL_CA_BUNDLE=$T/cert.pem
+rm -f "$HOME/.curlrc" "$T/curl.trace"
+
 echo "== 5 the token goes only to the Control that issued it"
 : > requests.log
 VOLENT_CONTROL_URL=https://127.0.0.1:$PORT $V status --json > s2.json
